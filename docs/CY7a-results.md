@@ -94,3 +94,17 @@ Verified using a temporary `FUNCTONE_PLUGIN_DIR` (user Plugin Store untouched):
 - `P06_hihat_static_closed.json` — 14" Hi-Hat static `closed` state (documents `>400M` Fuel limit)
 - `P07_sizzle_ride.json` — CY4 Rivet Sizzle Ride
 - `P08_plate128_functone_default_fuel.json` — 128-mode Plate rendered end-to-end inside unmodified Functone default `10M` Fuel (`P08_plate128_functone_project.wav`, `FT_plate_128_std.wav`)
+
+---
+
+## 7. Completion Status & User Listening Record
+
+- **Status**: **Complete** (within existing Functone Plugin ABI v1 scope).
+- **Listening evaluation** (recorded verbatim in [CY7a-listening-notes.md](CY7a-listening-notes.md)): **良い 6 / 普通 0 / 不自然 0** (`P08`, `FT_ride_natural_std`, `FT_ride_classic_std`, `FT_crash_16_thin_std`, `FT_crash_18_med_std`, `FT_plate_128_std` all rated **良い**). Audio quality passed; no further timbre tuning needed.
+- **Remaining open items (maintained; Fuel / Resource Policy handled separately in Functone)**:
+  1. Project Render default Fuel limit (`10,000,000`) restricting 512-mode Ride/Crash in unmodified Project `render`.
+  2. Dual-Shell Hi-Hat Fuel consumption (`>400M`).
+  3. Shared ringing state across Notes.
+  4. Continuous Hi-Hat pedal control and cross-Note hand choke.
+  5. External Audio Excitation.
+  6. Mode Bank sharing and per-Note initialization / compilation cost.
