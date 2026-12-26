@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cymbalium-core",
+    "crates/cymbalium-cli",
+]
+
+[workspace.package]
+version = "0.1.0-cy6a"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ohac/cymbalium"
+description = "Cymbalium — Physical and Stochastic Cymbal Synthesizer"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

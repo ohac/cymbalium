@@ -1,0 +1,11 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy3_classic_ride",
+  "display_name": "CY3 Classic 20\" Ride (512 Modes)",
+  "family": "ride",
+  "description": "CY3 Classic Ride (compatibility preset): preserves CY3's bright, crisp ride timbre (Rayleigh unbaffled radiation, mount-energy damping, 11g crisp Hertz contact, 28-dimple hammering).",
+  "mode_manifest": "../assets/modes/cy3_classic_ride.cmym.json",
+  "output_gain": 6.8,
+  "default_contact_time_ms": 0.18,
+  "provenance_license_status": "MIT_CLEAN"
+}

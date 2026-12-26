@@ -1,0 +1,11 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy4_natural_ride",
+  "display_name": "CY4 Natural 20\" Ride (512 Modes)",
+  "family": "ride",
+  "description": "CY4-calibrated Natural Ride ported cleanly into the unified CY5 engine.",
+  "mode_manifest": "../assets/modes/cy4_natural_ride.cmym.json",
+  "output_gain": 7.5,
+  "default_contact_time_ms": 0.28,
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT"
+}

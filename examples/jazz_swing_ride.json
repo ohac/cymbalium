@@ -1,0 +1,19 @@
+{
+  "description": "2-bar Jazz Swing Ride pattern (136 BPM, identical to CY1-CY5.5 comparison pattern)",
+  "duration_s": 7.028270833333333,
+  "adapt_zones": false,
+  "events": [
+    { "time_s": 0.020000, "zone": "bow", "radius_norm": 0.62, "angle_rad": 0.00, "velocity": 0.72, "stick_hardness": 0.65 },
+    { "time_s": 0.461176, "zone": "bow", "radius_norm": 0.60, "angle_rad": 0.25, "velocity": 0.66, "stick_hardness": 0.64 },
+    { "time_s": 0.755294, "zone": "bow", "radius_norm": 0.65, "angle_rad": 0.50, "velocity": 0.48, "stick_hardness": 0.60 },
+    { "time_s": 0.902353, "zone": "bow", "radius_norm": 0.62, "angle_rad": 0.75, "velocity": 0.76, "stick_hardness": 0.66 },
+    { "time_s": 1.343529, "zone": "bow", "radius_norm": 0.60, "angle_rad": 1.00, "velocity": 0.68, "stick_hardness": 0.65 },
+    { "time_s": 1.637647, "zone": "bow", "radius_norm": 0.66, "angle_rad": 1.25, "velocity": 0.46, "stick_hardness": 0.58 },
+    { "time_s": 1.784706, "zone": "bow", "radius_norm": 0.62, "angle_rad": 1.50, "velocity": 0.78, "stick_hardness": 0.67 },
+    { "time_s": 2.225882, "zone": "bow", "radius_norm": 0.59, "angle_rad": 1.75, "velocity": 0.68, "stick_hardness": 0.65 },
+    { "time_s": 2.520000, "zone": "bow", "radius_norm": 0.65, "angle_rad": 2.00, "velocity": 0.50, "stick_hardness": 0.60 },
+    { "time_s": 2.667059, "zone": "bell", "radius_norm": 0.20, "angle_rad": 2.25, "velocity": 0.72, "stick_hardness": 0.68 },
+    { "time_s": 3.108235, "zone": "bow", "radius_norm": 0.61, "angle_rad": 2.50, "velocity": 0.74, "stick_hardness": 0.66 },
+    { "time_s": 3.402353, "zone": "bow", "radius_norm": 0.66, "angle_rad": 2.75, "velocity": 0.52, "stick_hardness": 0.62 }
+  ]
+}

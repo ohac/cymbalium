@@ -1,0 +1,17 @@
+[package]
+name = "cymbalium-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command-line interface for Cymbalium mode inspection, validation, and offline WAV rendering."
+
+[[bin]]
+name = "cymbalium"
+path = "src/main.rs"
+
+[dependencies]
+cymbalium-core = { path = "../cymbalium-core" }
+
+[lints]
+workspace = true

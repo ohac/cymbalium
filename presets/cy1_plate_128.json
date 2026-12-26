@@ -1,0 +1,11 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy1_plate_128",
+  "display_name": "CY1 Analytical Thin Plate (128 Modes)",
+  "family": "metallic_plate",
+  "description": "CY1 Model B analytical free-edge Kirchhoff-Love circular plate (128 modes). Preserved for its clean musical metallic bell/percussion character.",
+  "mode_manifest": "../assets/modes/cy1_plate_128.cmym.json",
+  "output_gain": 3.2,
+  "default_contact_time_ms": 0.18,
+  "provenance_license_status": "MIT_CLEAN"
+}

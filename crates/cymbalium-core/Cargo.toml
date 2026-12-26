@@ -1,0 +1,12 @@
+[package]
+name = "cymbalium-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core physical and stochastic modal cymbal synthesis DSP engine (zero external crate dependencies, zero unsafe)."
+
+[dependencies]
+
+[lints]
+workspace = true

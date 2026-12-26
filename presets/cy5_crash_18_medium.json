@@ -1,0 +1,11 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy5_crash_18_medium",
+  "display_name": "CY5 18\" Medium Crash (512 Modes)",
+  "family": "crash",
+  "description": "CY5 18\" Medium Crash: larger 18-inch shell (1.55->1.02->0.66 mm, ~1.35 kg) with fuller low-mid body, longer sustain, and broad high-frequency wash growth on hard edge strikes.",
+  "mode_manifest": "../assets/modes/cy5_crash_18_medium.cmym.json",
+  "output_gain": 3.5,
+  "default_contact_time_ms": 0.24,
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT"
+}

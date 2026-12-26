@@ -1,0 +1,46 @@
+{
+  "format_version": "cymbalium-modebank-v1",
+  "instrument_id": "cy1_plate_32",
+  "display_name": "CY1 Analytical Thin Plate (32 Modes)",
+  "family": "metallic_plate",
+  "description": "CY1 Model B analytical free-edge Kirchhoff-Love circular plate (32 modes). Preserved for its clean musical metallic bell/percussion character.",
+  "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
+  "source_artifact_hash": "a0e869e4a0cd2eddbc59819a044fcca4a4e6e58dc1c96d09f3107f7f472c1814",
+  "sample_rate_origin_hz": 48000,
+  "mode_count": 32,
+  "radial_grid_len": 256,
+  "mixing_block_count": 0,
+  "binary_file": "cy1_plate_32.cmym.bin",
+  "binary_endianness": "little",
+  "binary_float_type": "f64",
+  "binary_byte_length": 69176,
+  "binary_sha256": "f7ff5c6d93afe5e32323600f2735e823494e9d79597e019ec324d8fa28920124",
+  "provenance": {
+    "origin_phase": "CY1",
+    "physical_model": "Analytical free-edge Kirchhoff-Love circular plate (Leissa 1969)",
+    "calibration_basis": "Pure analytical PDE + textbook B20 bronze constants (no external recordings)",
+    "license_status": "MIT_CLEAN",
+    "redistribution_note": "Derived purely from analytical equations; safe for MIT redistribution."
+  },
+  "geometry_material": {
+    "profile_type": "flat_circular_plate",
+    "diameter_m": 0.508,
+    "thickness_summary": "uniform 1.10 mm",
+    "density_kg_m3": 8700.0,
+    "youngs_modulus_pa": 85100000000.0,
+    "poissons_ratio": 0.36,
+    "shell_mass_kg": 1.9397
+  },
+  "normalization": {
+    "modal_mass": "unit_modal_mass",
+    "output_gain": 3.2,
+    "reference_impulse_scale": 1.0,
+    "default_contact_time_ms": 0.18,
+    "bell_radius_norm": 0.18,
+    "bow_radius_norm": 0.62,
+    "edge_radius_norm": 0.96,
+    "stick_hardness_scale": 1.0,
+    "bell_hardness_scale": 1.0,
+    "bell_level_trim_db": 0.0
+  }
+}

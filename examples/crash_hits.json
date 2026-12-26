@@ -1,0 +1,9 @@
+{
+  "description": "Soft and hard Crash edge strikes with full decay tail",
+  "duration_s": 5.5,
+  "adapt_zones": false,
+  "events": [
+    { "time_s": 0.03, "zone": "edge", "radius_norm": 0.93, "angle_rad": 0.0, "velocity": 0.35, "stick_hardness": 0.64 },
+    { "time_s": 1.60, "zone": "edge", "radius_norm": 0.93, "angle_rad": 0.8, "velocity": 0.75, "stick_hardness": 0.70 }
+  ]
+}

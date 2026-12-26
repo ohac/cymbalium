@@ -1,0 +1,11 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy5_bright_ride",
+  "display_name": "CY5 Bright 20\" Ride (512 Modes)",
+  "family": "ride",
+  "description": "CY5 Bright Ride: physically shaped via thicker medium-heavy profile (2.4 kg), higher bow arch (28 mm), brighter crisp Hertz contact (15g / 1.5e8), and open high-frequency radiation (no EQ hack).",
+  "mode_manifest": "../assets/modes/cy5_bright_ride.cmym.json",
+  "output_gain": 6.5,
+  "default_contact_time_ms": 0.19,
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT"
+}
