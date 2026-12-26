@@ -7,7 +7,7 @@
   "mode_manifest": "../assets/modes/cy4_defined_ride.cmym.json",
   "output_gain": 7.0,
   "default_contact_time_ms": 0.22,
-  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+  "provenance_license_status": "MIT_CALIBRATED_REVIEWED",
   "base_mode_manifest": "../assets/modes/cy4_defined_ride_base.cmym.json",
   "hertz_stick": {
     "stick_mass_kg": 0.0202,

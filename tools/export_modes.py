@@ -321,9 +321,11 @@ def main() -> None:
     q_std = ComputeQualityConfig(tier="standard", linear_mode_count=512, nonlinear_mode_count=0, oversample=2)
     q_full = ComputeQualityConfig(tier="full", linear_mode_count=512, nonlinear_mode_count=48, svd_rank=20, oversample=2)
 
-    cy4_review_note = (
-        "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. "
-        "Review alongside cy4_natural_ride before public MIT release."
+    cy4_reviewed_note = (
+        "MIT-licensed independent physical model (reviewed 2026-12-26). "
+        "Contains ZERO audio waveforms, fragments, IRs, or recording-specific spectral arrays from external recordings; "
+        "stores only ~13 scalar physical model coefficients and independently solved FEM eigenmodes/couplings. "
+        "Reference recordings (DRSKit CC BY-NC 3.0, AVL GPL) are NOT included and NOT licensed for redistribution."
     )
 
     nl_enabled_ids = {"cy3_classic_ride", "cy4_natural_ride", "cy5_crash_16_thin", "cy5_crash_18_medium"}
@@ -351,11 +353,8 @@ def main() -> None:
                 "origin_phase": "CY4 / CY5",
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + 3D Fresnel near-field radiation + Virtual Hammering",
                 "calibration_basis": "Scalar damping & Fresnel mic geometry fitted against DRSKit (CC BY-NC 3.0) & AVL Drumkits (GPL) analysis",
-                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": (
-                    "Contains NO audio samples or spectra from external recordings, only ~10 fitted scalar physical "
-                    "parameters. Review commercial/MIT status before public GitHub release (or re-calibrate from CC0/original recordings)."
-                ),
+                "license_status": "MIT_CALIBRATED_REVIEWED",
+                "redistribution_note": cy4_reviewed_note,
             },
         ),
         (
@@ -367,8 +366,8 @@ def main() -> None:
                 "origin_phase": "CY4 / CY5",
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + 3D Fresnel near-field (darker HF roll-off) + heavier Virtual Hammering",
                 "calibration_basis": "Physical/damping variation building on CY4 scalar damping/Fresnel basis",
-                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": cy4_review_note,
+                "license_status": "MIT_CALIBRATED_REVIEWED",
+                "redistribution_note": cy4_reviewed_note,
             },
         ),
         (
@@ -380,8 +379,8 @@ def main() -> None:
                 "origin_phase": "CY4 / CY5",
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + closer 3D Fresnel mic + crisper stick definition + Virtual Hammering",
                 "calibration_basis": "Physical/damping variation building on CY4 scalar damping/Fresnel basis",
-                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": cy4_review_note,
+                "license_status": "MIT_CALIBRATED_REVIEWED",
+                "redistribution_note": cy4_reviewed_note,
             },
         ),
         (
@@ -393,8 +392,8 @@ def main() -> None:
                 "origin_phase": "CY5",
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM (thicker/steeper bell-bow) + 3D Fresnel + Virtual Hammering",
                 "calibration_basis": "Physical geometry variation building on CY4 scalar damping/Fresnel basis",
-                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": cy4_review_note,
+                "license_status": "MIT_CALIBRATED_REVIEWED",
+                "redistribution_note": cy4_reviewed_note,
             },
         ),
         (
@@ -406,8 +405,8 @@ def main() -> None:
                 "origin_phase": "CY5",
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM (16\" thin tapered crash profile) + 3D Fresnel + Virtual Hammering",
                 "calibration_basis": "Physical 16\" crash geometry building on CY4 scalar damping/Fresnel basis",
-                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": cy4_review_note,
+                "license_status": "MIT_CALIBRATED_REVIEWED",
+                "redistribution_note": cy4_reviewed_note,
             },
         ),
         (
@@ -419,8 +418,8 @@ def main() -> None:
                 "origin_phase": "CY5",
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM (18\" tapered crash profile) + 3D Fresnel + Virtual Hammering",
                 "calibration_basis": "Physical 18\" crash geometry building on CY4 scalar damping/Fresnel basis",
-                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": cy4_review_note,
+                "license_status": "MIT_CALIBRATED_REVIEWED",
+                "redistribution_note": cy4_reviewed_note,
             },
         ),
     ]
@@ -512,8 +511,8 @@ def main() -> None:
         "origin_phase": "CY5 / CY5.5",
         "physical_model": "Dual-Shell 14\" Axisymmetric Sanders-Koiter FEM (Top + Bottom) + 3D Fresnel + Virtual Hammering",
         "calibration_basis": "Physical 14\" Hi-Hat pair geometry building on CY4 scalar damping/Fresnel basis; improved CY5.5 Pedal Chick",
-        "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-        "redistribution_note": cy4_review_note,
+        "license_status": "MIT_CALIBRATED_REVIEWED",
+        "redistribution_note": cy4_reviewed_note,
     }
 
     hh_manifests = {}

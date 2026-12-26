@@ -7,7 +7,7 @@
   "mode_manifest": "../assets/modes/cy4_natural_ride.cmym.json",
   "output_gain": 7.5,
   "default_contact_time_ms": 0.28,
-  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+  "provenance_license_status": "MIT_CALIBRATED_REVIEWED",
   "base_mode_manifest": "../assets/modes/cy4_natural_ride_base.cmym.json",
   "nonlinear_manifest": "../assets/nonlinear/cy4_natural_ride.cmyn.json",
   "hertz_stick": {

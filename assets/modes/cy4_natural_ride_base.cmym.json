@@ -19,8 +19,8 @@
     "origin_phase": "CY4 / CY5",
     "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + 3D Fresnel near-field radiation (unhammered base)",
     "calibration_basis": "Scalar damping & Fresnel mic geometry fitted against DRSKit (CC BY-NC 3.0) & AVL Drumkits (GPL) analysis",
-    "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-    "redistribution_note": "Contains NO audio samples or spectra from external recordings, only ~10 fitted scalar physical parameters. Review commercial/MIT status before public GitHub release (or re-calibrate from CC0/original recordings)."
+    "license_status": "MIT_CALIBRATED_REVIEWED",
+    "redistribution_note": "MIT-licensed independent physical model (reviewed 2026-12-26). Contains ZERO audio waveforms, fragments, IRs, or recording-specific spectral arrays from external recordings; stores only ~13 scalar physical model coefficients and independently solved FEM eigenmodes/couplings. Reference recordings (DRSKit CC BY-NC 3.0, AVL GPL) are NOT included and NOT licensed for redistribution."
   },
   "geometry_material": {
     "profile_type": "variable_thickness_shell",

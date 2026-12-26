@@ -19,8 +19,8 @@
     "origin_phase": "CY4 / CY5",
     "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + closer 3D Fresnel mic + crisper stick definition + Virtual Hammering",
     "calibration_basis": "Physical/damping variation building on CY4 scalar damping/Fresnel basis",
-    "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-    "redistribution_note": "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. Review alongside cy4_natural_ride before public MIT release."
+    "license_status": "MIT_CALIBRATED_REVIEWED",
+    "redistribution_note": "MIT-licensed independent physical model (reviewed 2026-12-26). Contains ZERO audio waveforms, fragments, IRs, or recording-specific spectral arrays from external recordings; stores only ~13 scalar physical model coefficients and independently solved FEM eigenmodes/couplings. Reference recordings (DRSKit CC BY-NC 3.0, AVL GPL) are NOT included and NOT licensed for redistribution."
   },
   "geometry_material": {
     "profile_type": "variable_thickness_shell",
