@@ -17,6 +17,7 @@
 use std::f64::consts::PI;
 
 use crate::error::{CymbaliumError, Result};
+use crate::kernels::{modal_free_decay_accum_f32, modal_free_decay_accum_f64, ComputeBackend};
 use crate::mode_bank::ModeBank;
 use crate::strike::{generate_strike_force, StrikeEvent};
 
@@ -30,6 +31,8 @@ pub struct EngineConfig {
     pub contact_time_ms_override: Option<f64>,
     /// Whether to apply zone radius/hardness/bell-trim adaptation from the manifest.
     pub adapt_zones: bool,
+    /// Explicit arithmetic backend (`F64Reference`, `F64Optimized`, or `F32`).
+    pub backend: ComputeBackend,
 }
 
 impl EngineConfig {
@@ -39,7 +42,13 @@ impl EngineConfig {
             output_gain_override: None,
             contact_time_ms_override: None,
             adapt_zones: false,
+            backend: ComputeBackend::F64Reference,
         }
+    }
+
+    pub fn with_backend(mut self, backend: ComputeBackend) -> Self {
+        self.backend = backend;
+        self
     }
 }
 
@@ -51,16 +60,19 @@ struct ActivePulse {
     /// Pre-multiplied `(b_re * modal_drive, b_im * modal_drive)` per active mode.
     bd_re: Vec<f64>,
     bd_im: Vec<f64>,
+    bd_re_f32: Vec<f32>,
+    bd_im_f32: Vec<f32>,
 }
 
-/// Stateful `f64` scalar linear modal cymbal synthesizer.
+/// Stateful linear modal cymbal synthesizer supporting `F64Reference`, `F64Optimized`, and `F32`.
 ///
-/// Designed for exact numerical agreement with Python `ModalResonatorBank` (`f64`),
+/// Designed for exact numerical agreement with Python `ModalResonatorBank` (`F64Reference`),
 /// strict sample-rate Nyquist safety, and exact block-size invariance.
 #[derive(Debug, Clone)]
 pub struct LinearModalEngine {
     bank: ModeBank,
     sample_rate: u32,
+    backend: ComputeBackend,
     output_gain: f64,
     contact_time_ms_base: f64,
     adapt_zones: bool,
@@ -69,7 +81,7 @@ pub struct LinearModalEngine {
     active_indices: Vec<usize>,
     muted_above_nyquist: usize,
 
-    // Exact ZOH complex coefficients for active modes (SoA layout ready for CY6d SIMD!)
+    // Exact ZOH complex coefficients for active modes (SoA layout)
     a_re: Vec<f64>,
     a_im: Vec<f64>,
     b_re: Vec<f64>,
@@ -80,7 +92,15 @@ pub struct LinearModalEngine {
     omega_d: Vec<f64>,
     sigma: Vec<f64>,
 
-    // Mutable continuous vibration state
+    // Optional f32 SoA poles/states when `backend == ComputeBackend::F32`
+    a_re_f32: Vec<f32>,
+    a_im_f32: Vec<f32>,
+    gam_re_f32: Vec<f32>,
+    gam_im_f32: Vec<f32>,
+    z_re_f32: Vec<f32>,
+    z_im_f32: Vec<f32>,
+
+    // Mutable continuous vibration state (f64)
     z_re: Vec<f64>,
     z_im: Vec<f64>,
     sample_clock: u64,
@@ -186,9 +206,31 @@ impl LinearModalEngine {
         }
 
         let m_act = active_indices.len();
+        let (a_re_f32, a_im_f32, gam_re_f32, gam_im_f32, z_re_f32, z_im_f32) =
+            if config.backend == ComputeBackend::F32 {
+                (
+                    a_re.iter().map(|&v| v as f32).collect(),
+                    a_im.iter().map(|&v| v as f32).collect(),
+                    gam_re.iter().map(|&v| v as f32).collect(),
+                    gam_im.iter().map(|&v| v as f32).collect(),
+                    vec![0.0_f32; m_act],
+                    vec![0.0_f32; m_act],
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
+
         Ok(Self {
             bank,
             sample_rate: config.sample_rate,
+            backend: config.backend,
             output_gain,
             contact_time_ms_base,
             adapt_zones: config.adapt_zones,
@@ -203,6 +245,12 @@ impl LinearModalEngine {
             omega_0: omega_0_vec,
             omega_d: omega_d_vec,
             sigma: sigma_vec,
+            a_re_f32,
+            a_im_f32,
+            gam_re_f32,
+            gam_im_f32,
+            z_re_f32,
+            z_im_f32,
             z_re: vec![0.0_f64; m_act],
             z_im: vec![0.0_f64; m_act],
             sample_clock: 0,
@@ -212,6 +260,10 @@ impl LinearModalEngine {
 
     pub fn bank(&self) -> &ModeBank {
         &self.bank
+    }
+
+    pub fn backend(&self) -> ComputeBackend {
+        self.backend
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -230,10 +282,34 @@ impl LinearModalEngine {
         self.sample_clock
     }
 
+    /// Causal processing latency [samples] (`0` for linear ZOH modal engine).
+    pub fn latency_samples(&self) -> usize {
+        0
+    }
+
+    /// Estimated natural decay tail length (max modal `T60`) [s].
+    pub fn estimated_tail_s(&self) -> f64 {
+        self.bank.max_t60_s()
+    }
+
+    /// Runtime DSP state memory footprint (excluding mode bank) [bytes].
+    pub fn dsp_state_bytes(&self) -> usize {
+        self.active_indices.len() * (8 + 11 * 8)
+            + (self.a_re_f32.len()
+                + self.a_im_f32.len()
+                + self.gam_re_f32.len()
+                + self.gam_im_f32.len()
+                + self.z_re_f32.len()
+                + self.z_im_f32.len())
+                * 4
+    }
+
     /// Reset all modal states, sample clock, and queued pulses to exact rest.
     pub fn reset(&mut self) {
         self.z_re.fill(0.0);
         self.z_im.fill(0.0);
+        self.z_re_f32.fill(0.0);
+        self.z_im_f32.fill(0.0);
         self.sample_clock = 0;
         self.queued_pulses.clear();
     }
@@ -241,6 +317,17 @@ impl LinearModalEngine {
     /// Instantaneous total mechanical energy `sum_k 0.5*(q_dot^2 + omega_0^2*q^2)`.
     pub fn total_mechanical_energy(&self) -> f64 {
         let mut total = 0.0_f64;
+        if self.backend == ComputeBackend::F32 {
+            for k in 0..self.z_re_f32.len() {
+                let zr = self.z_re_f32[k] as f64;
+                let zi = self.z_im_f32[k] as f64;
+                let v = zr + (self.sigma[k] / self.omega_d[k]) * zi;
+                let q = -zi / self.omega_d[k];
+                let w0q = self.omega_0[k] * q;
+                total += 0.5 * (v * v + w0q * w0q);
+            }
+            return total;
+        }
         for k in 0..self.z_re.len() {
             let v = self.z_re[k] + (self.sigma[k] / self.omega_d[k]) * self.z_im[k];
             let q = -self.z_im[k] / self.omega_d[k];
@@ -248,6 +335,18 @@ impl LinearModalEngine {
             total += 0.5 * (v * v + w0q * w0q);
         }
         total
+    }
+
+    /// Schedule a strike at `sample_offset` samples relative to current `sample_clock`.
+    pub fn schedule_strike_at_offset(
+        &mut self,
+        sample_offset: usize,
+        event: &StrikeEvent,
+    ) -> Result<()> {
+        let mut ev = event.clone();
+        ev.time_s =
+            ((self.sample_clock + (sample_offset as u64)) as f64) / (self.sample_rate as f64);
+        self.schedule_strike(&ev)
     }
 
     /// Schedule a strike event on the engine's sample timeline (`ev.time_s * sample_rate`).
@@ -273,10 +372,26 @@ impl LinearModalEngine {
         let m_act = self.active_indices.len();
         let mut bd_re = Vec::with_capacity(m_act);
         let mut bd_im = Vec::with_capacity(m_act);
+        let mut bd_re_f32 = if self.backend == ComputeBackend::F32 {
+            Vec::with_capacity(m_act)
+        } else {
+            Vec::new()
+        };
+        let mut bd_im_f32 = if self.backend == ComputeBackend::F32 {
+            Vec::with_capacity(m_act)
+        } else {
+            Vec::new()
+        };
         for (i, &orig_k) in self.active_indices.iter().enumerate() {
             let drv = spatial_full[orig_k] * self.bank.excitation_gains[orig_k];
-            bd_re.push(self.b_re[i] * drv);
-            bd_im.push(self.b_im[i] * drv);
+            let br = self.b_re[i] * drv;
+            let bi = self.b_im[i] * drv;
+            bd_re.push(br);
+            bd_im.push(bi);
+            if self.backend == ComputeBackend::F32 {
+                bd_re_f32.push(br as f32);
+                bd_im_f32.push(bi as f32);
+            }
         }
 
         self.queued_pulses.push(ActivePulse {
@@ -284,6 +399,8 @@ impl LinearModalEngine {
             pulse,
             bd_re,
             bd_im,
+            bd_re_f32,
+            bd_im_f32,
         });
         Ok(())
     }
@@ -296,12 +413,211 @@ impl LinearModalEngine {
         Ok(())
     }
 
+    /// Render the next `out.len()` samples into an `f32` buffer (zero heap allocs!).
+    pub fn render_block_f32(&mut self, out: &mut [f32]) {
+        let mut tmp = [0.0_f64; 64];
+        let mut pos = 0;
+        while pos < out.len() {
+            let chunk = (out.len() - pos).min(64);
+            self.render_block(&mut tmp[..chunk]);
+            for i in 0..chunk {
+                out[pos + i] = tmp[i] as f32;
+            }
+            pos += chunk;
+        }
+    }
+
     /// Render the next `out.len()` samples into `out`, preserving state across calls.
     ///
     /// Strict block-size invariance: rendering `N` samples in one call produces
     /// bit-for-bit identical output to rendering `N` samples across any partition
     /// of arbitrary block sizes (e.g., 1, 37, 64, 128, 513, 4096).
     pub fn render_block(&mut self, out: &mut [f64]) {
+        match self.backend {
+            ComputeBackend::F64Reference => self.render_block_f64_ref(out),
+            ComputeBackend::F64Optimized => self.render_block_f64_opt(out),
+            ComputeBackend::F32 => self.render_block_f32_backend(out),
+        }
+    }
+
+    fn next_free_decay_span(&self, n: u64, remaining: usize) -> usize {
+        let mut limit = remaining;
+        for p in &self.queued_pulses {
+            let end = p.start_sample + (p.pulse.len() as u64);
+            if n >= p.start_sample && n < end {
+                return 0;
+            }
+            if p.start_sample > n {
+                let dist = (p.start_sample - n) as usize;
+                if dist < limit {
+                    limit = dist;
+                }
+            }
+        }
+        limit
+    }
+
+    fn render_block_f64_opt(&mut self, out: &mut [f64]) {
+        let m = self.z_re.len();
+        let gain = self.output_gain;
+        let total = out.len();
+        let mut pos = 0usize;
+
+        while pos < total {
+            let n = self.sample_clock;
+            let free_len = self.next_free_decay_span(n, total - pos);
+            if free_len > 0 {
+                let any_nz =
+                    self.z_re.iter().any(|&v| v != 0.0) || self.z_im.iter().any(|&v| v != 0.0);
+                if !any_nz {
+                    out[pos..pos + free_len].fill(0.0);
+                    self.sample_clock = n + (free_len as u64);
+                    pos += free_len;
+                    continue;
+                }
+                let mut left = free_len;
+                while left > 0 {
+                    // Tiles anchored to the absolute sample clock => strict block-size invariance.
+                    let tile = left.min(64 - (self.sample_clock % 64) as usize);
+                    let slice = &mut out[pos..pos + tile];
+                    slice.fill(0.0);
+                    modal_free_decay_accum_f64(
+                        &mut self.z_re,
+                        &mut self.z_im,
+                        &self.a_re,
+                        &self.a_im,
+                        &self.gam_re,
+                        &self.gam_im,
+                        1.0,
+                        slice,
+                    );
+                    for y in slice.iter_mut() {
+                        *y *= gain;
+                    }
+                    self.sample_clock += tile as u64;
+                    pos += tile;
+                    left -= tile;
+                }
+                continue;
+            }
+
+            for k in 0..m {
+                let zr = self.z_re[k];
+                let zi = self.z_im[k];
+                let ar = self.a_re[k];
+                let ai = self.a_im[k];
+                self.z_re[k] = ar * zr - ai * zi;
+                self.z_im[k] = ar * zi + ai * zr;
+            }
+            for p in &self.queued_pulses {
+                if n >= p.start_sample {
+                    let offset = (n - p.start_sample) as usize;
+                    if offset < p.pulse.len() {
+                        let f_n = p.pulse[offset];
+                        if f_n != 0.0 {
+                            for k in 0..m {
+                                self.z_re[k] += p.bd_re[k] * f_n;
+                                self.z_im[k] += p.bd_im[k] * f_n;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut y = 0.0_f64;
+            for k in 0..m {
+                y += self.gam_re[k] * self.z_re[k] - self.gam_im[k] * self.z_im[k];
+            }
+            out[pos] = y * gain;
+            self.sample_clock = n + 1;
+            pos += 1;
+        }
+
+        let now = self.sample_clock;
+        self.queued_pulses
+            .retain(|p| p.start_sample + (p.pulse.len() as u64) > now);
+    }
+
+    fn render_block_f32_backend(&mut self, out: &mut [f64]) {
+        let m = self.z_re_f32.len();
+        let gain = self.output_gain;
+        let total = out.len();
+        let mut pos = 0usize;
+        let mut tile_f32 = [0.0_f32; 64];
+
+        while pos < total {
+            let n = self.sample_clock;
+            let free_len = self.next_free_decay_span(n, total - pos);
+            if free_len > 0 {
+                let any_nz = self.z_re_f32.iter().any(|&v| v != 0.0)
+                    || self.z_im_f32.iter().any(|&v| v != 0.0);
+                if !any_nz {
+                    out[pos..pos + free_len].fill(0.0);
+                    self.sample_clock = n + (free_len as u64);
+                    pos += free_len;
+                    continue;
+                }
+                let mut left = free_len;
+                while left > 0 {
+                    // Tiles anchored to the absolute sample clock => strict block-size invariance.
+                    let tile = left.min(64 - (self.sample_clock % 64) as usize);
+                    let t_buf = &mut tile_f32[..tile];
+                    t_buf.fill(0.0);
+                    modal_free_decay_accum_f32(
+                        &mut self.z_re_f32,
+                        &mut self.z_im_f32,
+                        &self.a_re_f32,
+                        &self.a_im_f32,
+                        &self.gam_re_f32,
+                        &self.gam_im_f32,
+                        1.0,
+                        t_buf,
+                    );
+                    for i in 0..tile {
+                        out[pos + i] = (t_buf[i] as f64) * gain;
+                    }
+                    self.sample_clock += tile as u64;
+                    pos += tile;
+                    left -= tile;
+                }
+                continue;
+            }
+
+            for k in 0..m {
+                let zr = self.z_re_f32[k];
+                let zi = self.z_im_f32[k];
+                let ar = self.a_re_f32[k];
+                let ai = self.a_im_f32[k];
+                self.z_re_f32[k] = ar * zr - ai * zi;
+                self.z_im_f32[k] = ar * zi + ai * zr;
+            }
+            for p in &self.queued_pulses {
+                if n >= p.start_sample {
+                    let offset = (n - p.start_sample) as usize;
+                    if offset < p.pulse.len() {
+                        let f_n = p.pulse[offset] as f32;
+                        if f_n != 0.0 {
+                            for k in 0..m {
+                                self.z_re_f32[k] += p.bd_re_f32[k] * f_n;
+                                self.z_im_f32[k] += p.bd_im_f32[k] * f_n;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut y = 0.0_f32;
+            for k in 0..m {
+                y += self.gam_re_f32[k] * self.z_re_f32[k] - self.gam_im_f32[k] * self.z_im_f32[k];
+            }
+            out[pos] = (y as f64) * gain;
+            self.sample_clock = n + 1;
+            pos += 1;
+        }
+        let now = self.sample_clock;
+        self.queued_pulses
+            .retain(|p| p.start_sample + (p.pulse.len() as u64) > now);
+    }
+
+    fn render_block_f64_ref(&mut self, out: &mut [f64]) {
         let m = self.z_re.len();
         let gain = self.output_gain;
 

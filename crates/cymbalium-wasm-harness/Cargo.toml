@@ -1,0 +1,21 @@
+[package]
+name = "cymbalium-wasm-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal zero-dependency wasm32 cdylib harness for verifying Cymbalium in Node/Wasmtime"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cymbalium-core = { path = "../cymbalium-core" }
+
+[lints.rust]
+# Minimal, explicitly audited FFI boundary unsafe only for extern "C" raw slice/handle exports.
+# cymbalium-core and cymbalium-cli remain strictly unsafe_code = "forbid".
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"

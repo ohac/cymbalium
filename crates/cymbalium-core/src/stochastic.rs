@@ -749,6 +749,8 @@ pub(crate) struct StochasticRuntime {
     point_drives: Vec<Vec<f64>>, // P x M_active
     point_scale: f64,
     cached_exc_gain: f64,
+    /// Gram matrix `G[p][q] = sum_k drive_p[k] * drive_q[k]` (row-major 4x4) for span energy diagnostics.
+    drive_gram: [f64; 16],
 
     // Mechanism C: Ornstein–Uhlenbeck AR(1) state
     ou_alpha: f64,
@@ -827,6 +829,16 @@ impl StochasticRuntime {
             }
         }
         let point_scale = 1.0 / (n_pts as f64).sqrt();
+        let mut drive_gram = [0.0_f64; 16];
+        for p in 0..point_drives.len() {
+            for q in 0..point_drives.len() {
+                drive_gram[p * 4 + q] = point_drives[p]
+                    .iter()
+                    .zip(&point_drives[q])
+                    .map(|(a, b)| a * b)
+                    .sum();
+            }
+        }
 
         // Mechanism C: OU AR(1) coefficients
         let dt_blk = (cfg.control_block_samples as f64) * dt;
@@ -893,6 +905,7 @@ impl StochasticRuntime {
             point_drives,
             point_scale,
             cached_exc_gain: 0.0,
+            drive_gram,
             ou_alpha,
             ou_sigma,
             u_shared_f: 0.0,
@@ -1163,15 +1176,13 @@ impl StochasticRuntime {
         )
     }
 
-    /// Generate Mechanism A noise excitation force for this sample and add directly into `z`.
-    /// Also advances the streaming noise filters deterministically at every sample.
+    /// Advance all per-sample scalar stochastic state (wash envelope, Mechanism A point noise
+    /// filters/PRNG, Mechanism E shimmer filter/PRNG, quantum cursor) WITHOUT touching modal state.
+    ///
+    /// Returns `(drive_gain, point_samples, direct_shimmer_sample)`. The exact same draw order is
+    /// used by the reference per-sample path and by the optimized span filler.
     #[inline]
-    pub(crate) fn step_noise_excitation_and_shimmer(
-        &mut self,
-        choked: bool,
-        z_re: &mut [f64],
-        z_im: &mut [f64],
-    ) -> f64 {
+    fn advance_scalar_sample(&mut self, choked: bool) -> (f64, [f64; 4], f64) {
         // Compute current post-strike wash envelope & advance 2-pole exponential state
         let env_val = (self.env_slow - self.env_fast).max(0.0);
         if choked {
@@ -1183,8 +1194,10 @@ impl StochasticRuntime {
         }
 
         // Mechanism A: always advance point noise streams deterministically
+        let mut gain = 0.0_f64;
+        let mut pt_samples = [0.0_f64; 4];
         if self.exc_amt > 1e-9 && !self.point_filters.is_empty() {
-            let gain = match self.cfg.noise_drive_mode {
+            gain = match self.cfg.noise_drive_mode {
                 NoiseDriveMode::EnergyCoupled => self.cached_exc_gain,
                 NoiseDriveMode::FixedEnvelope => {
                     if !choked && env_val > 1e-7 {
@@ -1194,27 +1207,9 @@ impl StochasticRuntime {
                     }
                 }
             };
-
-            let n_pts = self.point_filters.len();
-            let mut pt_samples = [0.0_f64; 4];
             for (pt, pf) in self.point_filters.iter_mut().enumerate() {
                 let raw = self.rng_exc.next_normal_f64();
                 pt_samples[pt] = pf.process(raw) * self.point_scale;
-            }
-
-            if gain > 1e-12 {
-                let m = self.mode_count;
-                let mut f_sq = 0.0_f64;
-                for k in 0..m {
-                    let mut fk = 0.0_f64;
-                    for (pt, &pt_s) in pt_samples.iter().enumerate().take(n_pts) {
-                        fk += (gain * pt_s) * self.point_drives[pt][k];
-                    }
-                    z_re[k] += self.b_cur_re[k] * fk;
-                    z_im[k] += self.b_cur_im[k] * fk;
-                    f_sq += fk * fk;
-                }
-                self.diag.noise_energy_in += f_sq;
             }
         }
 
@@ -1242,7 +1237,106 @@ impl StochasticRuntime {
             self.quantum_idx += 1;
         }
 
+        (gain, pt_samples, direct_sample)
+    }
+
+    /// Generate Mechanism A noise excitation force for this sample and add directly into `z`.
+    /// Also advances the streaming noise filters deterministically at every sample.
+    #[inline]
+    pub(crate) fn step_noise_excitation_and_shimmer(
+        &mut self,
+        choked: bool,
+        z_re: &mut [f64],
+        z_im: &mut [f64],
+    ) -> f64 {
+        let (gain, pt_samples, direct_sample) = self.advance_scalar_sample(choked);
+        if gain > 1e-12 {
+            let n_pts = self.point_filters.len();
+            let m = self.mode_count;
+            let mut f_sq = 0.0_f64;
+            for k in 0..m {
+                let mut fk = 0.0_f64;
+                for (pt, &pt_s) in pt_samples.iter().enumerate().take(n_pts) {
+                    fk += (gain * pt_s) * self.point_drives[pt][k];
+                }
+                z_re[k] += self.b_cur_re[k] * fk;
+                z_im[k] += self.b_cur_im[k] * fk;
+                f_sq += fk * fk;
+            }
+            self.diag.noise_energy_in += f_sq;
+        }
         direct_sample
+    }
+
+    /// Number of samples remaining before the next fixed control-quantum boundary.
+    #[inline]
+    pub(crate) fn samples_left_in_quantum(&self) -> usize {
+        self.quantum_len - self.sample_in_quantum
+    }
+
+    /// `true` when the cursor sits exactly on a control-quantum boundary.
+    #[inline]
+    pub(crate) fn at_quantum_boundary(&self) -> bool {
+        self.sample_in_quantum == 0
+    }
+
+    /// Number of Mechanism A drive points that participate in modal excitation.
+    #[inline]
+    pub(crate) fn active_drive_points(&self) -> usize {
+        if self.exc_amt > 1e-9 {
+            self.point_filters.len()
+        } else {
+            0
+        }
+    }
+
+    /// Mechanism A spatial drive vectors (`P x M_active`).
+    #[inline]
+    pub(crate) fn point_drives(&self) -> &[Vec<f64>] {
+        &self.point_drives
+    }
+
+    /// Optimized-backend span filler: advances `len` samples of scalar stochastic state and writes
+    /// the per-point modal drive series `series[p * stride + t] = gain_t * point_sample_{p,t}`
+    /// (exactly `0.0` when the reference path would skip excitation) plus the direct shimmer
+    /// samples. Noise input energy diagnostics use the precomputed drive Gram matrix.
+    pub(crate) fn fill_noise_span(
+        &mut self,
+        choked: bool,
+        len: usize,
+        stride: usize,
+        series: &mut [f64],
+        shimmer_out: &mut [f64],
+    ) {
+        let n_pts = self.active_drive_points();
+        for t in 0..len {
+            let (gain, pt_s, direct) = self.advance_scalar_sample(choked);
+            shimmer_out[t] = direct;
+            if gain > 1e-12 {
+                let mut sp = [0.0_f64; 4];
+                for p in 0..n_pts {
+                    sp[p] = gain * pt_s[p];
+                    series[p * stride + t] = sp[p];
+                }
+                let mut f_sq = 0.0_f64;
+                for p in 0..n_pts {
+                    for q in 0..n_pts {
+                        f_sq += sp[p] * sp[q] * self.drive_gram[p * 4 + q];
+                    }
+                }
+                self.diag.noise_energy_in += f_sq;
+            } else {
+                for p in 0..n_pts {
+                    series[p * stride + t] = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Runtime stochastic DSP state footprint [bytes].
+    pub(crate) fn dsp_state_bytes(&self) -> usize {
+        let m = self.mode_count;
+        (6 * m + self.point_drives.len() * m) * 8 + m + 512
     }
 
     pub(crate) fn record_strike_energy(&mut self, e: f64) {

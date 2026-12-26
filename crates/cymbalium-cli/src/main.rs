@@ -1,8 +1,9 @@
-//! Cymbalium CLI (CY6c) — inspect/validate presets & mode banks and render 48 kHz / PCM24 / Mono WAVs.
+//! Cymbalium CLI (CY6d) — inspect/validate presets & mode banks and render 48 kHz / PCM24 / Mono WAVs.
 //!
 //! Supports Single-Shell Ride / Crash / Plate presets AND Dual-Shell Hi-Hat presets,
 //! Stick / Mallet / Brush / External Audio exciters, Stochastic DSP A–E, Rivet / Chain Sizzle,
-//! Improved CY5.5 Pedal Chick, and Full Nonlinear SAV (`--quality full`).
+//! Improved CY5.5 Pedal Chick, Full Nonlinear SAV (`--quality full`), and explicit compute
+//! backends (`--backend f64-ref | f64 | f32`).
 
 mod wav_io;
 
@@ -18,9 +19,10 @@ use cymbalium_core::{
     make_bandlimited_noise_burst, make_impulse_excitation, make_short_percussive_signal,
     make_sine_sweep_excitation, make_sustained_chord_signal, normalize_audio, parse_events_json,
     reject_unsupported_feature, write_wav_pcm24_mono, AudioStats, BrushGesture, BrushParams,
-    CymbalEngine, CymbalEngineConfig, CymbalPreset, ExternalChannelConfig, HiHatConfig,
-    HiHatEngine, HiHatPreset, MalletMode, MalletParams, PedalControlPoint, QualityTier,
-    SizzleConfig, SplitMix64, StochasticConfig, StrikeEvent, StrikeModel, Xoshiro256PlusPlus,
+    ComputeBackend, CymbalEngine, CymbalEngineConfig, CymbalPreset, ExternalChannelConfig,
+    HiHatConfig, HiHatEngine, HiHatPreset, MalletMode, MalletParams, PedalControlPoint,
+    QualityTier, SizzleConfig, SplitMix64, StochasticConfig, StrikeEvent, StrikeModel,
+    Xoshiro256PlusPlus,
 };
 
 fn print_usage() {
@@ -28,14 +30,23 @@ fn print_usage() {
         "Cymbalium CLI ({})\n\
          \n\
          Usage:\n\
-         \x20 cymbalium info <preset_or_mode.json> [--quality <tier>] [--stochastic <spec>]\n\
-         \x20 cymbalium validate <preset_or_mode.json>\n\
-         \x20 cymbalium render-hit --mode <path> --out <out.wav> [options]\n\
-         \x20 cymbalium render-events --mode <path> --events <events.json> --out <out.wav> [options]\n\
+         \x20 cymbalium list-presets [--presets-dir <dir>]\n\
+         \x20 cymbalium info <preset_or_id_or_mode.json> [--quality <tier>] [--backend <b>] [--stochastic <spec>]\n\
+         \x20 cymbalium validate <preset_or_id_or_mode.json>\n\
+         \x20 cymbalium render-hit --mode <path_or_id> --out <out.wav> [options]\n\
+         \x20 cymbalium render-events --mode <path_or_id> --events <events.json> --out <out.wav> [options]\n\
          \n\
-         Quality & Exciter Options:\n\
-         \x20 --preset <path>           Alias for --mode <path> (auto-detects Single-Shell vs Hi-Hat)\n\
+         Examples:\n\
+         \x20 cymbalium list-presets\n\
+         \x20 cymbalium info cy4_natural_ride --quality standard --backend f32\n\
+         \x20 cymbalium render-hit --preset cy5_bright_ride --quality standard --backend f32 --zone bow --out ride.wav\n\
+         \x20 cymbalium render-events --preset cy5_crash_16_thin --quality full --backend f64 --events seq.json --out crash.wav\n\
+         \n\
+         Quality, Backend & Exciter Options:\n\
+         \x20 --preset <path_or_id>     Alias for --mode (accepts path or bundled preset ID)\n\
+         \x20 --presets-dir <dir>       Override preset search directory\n\
          \x20 --quality <tier>          light (default) | minimal-hertz | standard | full\n\
+         \x20 --backend <backend>       f64-ref (default, bit-exact) | f64 (opt) | f32 (SIMD-friendly)\n\
          \x20 --strike-model <model>    unidirectional | hertz | mallet-hertz | mallet-pulse\n\
          \x20 --mallet <spec>           soft_felt | medium_felt | hard_rubber | path.json\n\
          \x20 --mallet-mode <mode>      hertz (default) | smooth_pulse\n\
@@ -69,7 +80,7 @@ fn print_usage() {
          \x20 --adapt-zones             Apply preset zone radius/hardness/bell-trim adaptation\n\
          \x20 --sav-gamma <f64>         Override Full SAV relaxation_factor (e.g. 0.0 for linear limit)\n\
          \x20 --normalize <dBFS>        Also write a peak-normalized copy (e.g. -1.0)\n\
-         \x20 --dump-diagnostics <json> Write physical/stochastic/SAV/Hi-Hat diagnostics JSON",
+         \x20 --dump-diagnostics <json> Write physical/stochastic/SAV/Hi-Hat/perf diagnostics JSON",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -82,6 +93,7 @@ fn main() {
     }
 
     let res = match args[0].as_str() {
+        "list-presets" => cmd_list_presets(&args[1..]),
         "info" => cmd_info(&args[1..]),
         "validate" => cmd_validate(&args[1..]),
         "render-hit" => cmd_render_hit(&args[1..]),
@@ -94,6 +106,134 @@ fn main() {
         eprintln!("error: {msg}");
         process::exit(1);
     }
+}
+
+fn find_presets_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(d) = override_dir {
+        if d.is_dir() {
+            return Some(d.to_path_buf());
+        }
+        return None;
+    }
+    if let Ok(data_dir) = env::var("CYMBALIUM_DATA_DIR") {
+        let p = PathBuf::from(data_dir).join("presets");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            let nix_share = bin_dir.join("../share/cymbalium/presets");
+            if nix_share.is_dir() {
+                return Some(nix_share);
+            }
+            let local_presets = bin_dir.join("../../presets");
+            if local_presets.is_dir() {
+                return Some(local_presets);
+            }
+        }
+    }
+    let cwd_presets = PathBuf::from("presets");
+    if cwd_presets.is_dir() {
+        return Some(cwd_presets);
+    }
+    None
+}
+
+fn resolve_preset_path(spec: &str, override_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let direct = PathBuf::from(spec);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Some(dir) = find_presets_dir(override_dir) {
+        let candidate = dir.join(spec);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if !spec.ends_with(".json") {
+            let with_ext = dir.join(format!("{spec}.json"));
+            if with_ext.is_file() {
+                return Ok(with_ext);
+            }
+        }
+    }
+    Err(format!(
+        "could not resolve preset or mode path '{spec}' (try 'cymbalium list-presets' or pass --presets-dir)"
+    ))
+}
+
+fn cmd_list_presets(args: &[String]) -> Result<(), String> {
+    let mut dir_override: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--presets-dir" => {
+                dir_override = Some(PathBuf::from(next_val(args, &mut i, "--presets-dir")?))
+            }
+            other => return Err(format!("unknown option '{other}' for list-presets")),
+        }
+        i += 1;
+    }
+    let dir = find_presets_dir(dir_override.as_deref()).ok_or_else(|| {
+        "no preset directory found (set CYMBALIUM_DATA_DIR or pass --presets-dir)".to_string()
+    })?;
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("failed to read presets dir '{}': {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    entries.sort();
+
+    println!("Presets directory: {}", dir.display());
+    println!(
+        "{:<24} {:<10} {:<14} {:<6} DISPLAY NAME",
+        "ID", "FAMILY", "CAPABILITIES", "SAV"
+    );
+    for p in entries {
+        let text = match fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let val = match parse_json(&text) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let id = val
+            .opt_str("preset_id")
+            .ok()
+            .flatten()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string()
+            });
+        let display = val.opt_str("display_name").ok().flatten().unwrap_or("-");
+        let is_hh = val.get("top_mode_manifest").is_some();
+        let family = if is_hh {
+            "hihat"
+        } else {
+            val.opt_str("family").ok().flatten().unwrap_or("cymbal")
+        };
+        let has_sav = val.get("nonlinear_manifest").is_some();
+        let caps = if is_hh {
+            "dual-shell"
+        } else if val.get("base_mode_manifest").is_some() {
+            "light/min/std"
+        } else {
+            "light/std"
+        };
+        println!(
+            "{:<24} {:<10} {:<14} {:<6} {}",
+            id,
+            family,
+            caps,
+            if has_sav { "yes" } else { "no" },
+            display
+        );
+    }
+    Ok(())
 }
 
 fn is_hihat_preset_file(path: &Path) -> Result<bool, String> {
@@ -149,13 +289,41 @@ fn load_brush_spec(spec: &str) -> Result<BrushParams, String> {
 fn cmd_info(args: &[String]) -> Result<(), String> {
     let path_str = args
         .first()
-        .ok_or_else(|| "usage: cymbalium info <preset_or_mode.json>".to_string())?;
-    let path = PathBuf::from(path_str);
+        .ok_or_else(|| "usage: cymbalium info <preset_or_id_or_mode.json>".to_string())?;
+    let mut quality = QualityTier::Standard;
+    let mut backend = ComputeBackend::F64Reference;
+    let mut stoch = StochasticConfig::off();
+    let mut presets_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--quality" => {
+                quality = QualityTier::parse(next_val(args, &mut i, "--quality")?)
+                    .map_err(|e| e.to_string())?;
+            }
+            "--backend" => {
+                backend = ComputeBackend::parse(next_val(args, &mut i, "--backend")?)
+                    .map_err(|e| e.to_string())?;
+            }
+            "--stochastic" => {
+                stoch = load_stochastic_spec(next_val(args, &mut i, "--stochastic")?)?;
+            }
+            "--presets-dir" => {
+                presets_dir = Some(PathBuf::from(next_val(args, &mut i, "--presets-dir")?));
+            }
+            other => return Err(format!("unknown option '{other}' for info")),
+        }
+        i += 1;
+    }
+    let path = resolve_preset_path(path_str, presets_dir.as_deref())?;
 
     if is_hihat_preset_file(&path)? {
         let hh = HiHatPreset::load_from_path(&path).map_err(|e| e.to_string())?;
         let st = hh.top_bank.validate().map_err(|e| e.to_string())?;
         let sb = hh.bottom_bank.validate().map_err(|e| e.to_string())?;
+        let mut hh_cfg = HiHatConfig::new(48_000);
+        hh_cfg.backend = backend;
+        let eng = HiHatEngine::new(&hh, hh_cfg).map_err(|e| e.to_string())?;
         println!("Preset ID         : {}", hh.preset_id);
         println!("Display Name      : {}", hh.display_name);
         println!("Family            : hihat (Dual-Shell)");
@@ -181,33 +349,37 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             hh.params.default_pedal_chick_character
         );
         println!(
+            "Backend / Memory  : backend={}, latency={} smp, tail={:.2} s, mode_bytes={}, state_bytes={}",
+            backend.as_str(),
+            eng.latency_samples(),
+            eng.estimated_tail_s(),
+            hh.mode_banks_memory_bytes(),
+            eng.dsp_state_bytes()
+        );
+        println!(
             "Provenance        : license={}",
             hh.top_bank.manifest.provenance.license_status
         );
         return Ok(());
     }
 
-    let mut quality = QualityTier::Standard;
-    let mut stoch = StochasticConfig::off();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--quality" => {
-                quality = QualityTier::parse(next_val(args, &mut i, "--quality")?)
-                    .map_err(|e| e.to_string())?;
-            }
-            "--stochastic" => {
-                stoch = load_stochastic_spec(next_val(args, &mut i, "--stochastic")?)?;
-            }
-            other => return Err(format!("unknown option '{other}' for info")),
-        }
-        i += 1;
-    }
-
     let preset = CymbalPreset::load_from_path(&path).map_err(|e| e.to_string())?;
     let bank = preset.bank_for_quality(quality);
     let sum = bank.validate().map_err(|e| e.to_string())?;
     let m = &bank.manifest;
+    let (latency, tail_s, state_bytes) = {
+        let mut cfg = CymbalEngineConfig::new(48_000, quality);
+        cfg.backend = backend;
+        cfg.stochastic = stoch.clone();
+        match CymbalEngine::new(&preset, cfg) {
+            Ok(eng) => (
+                eng.latency_samples(),
+                eng.estimated_tail_s(),
+                eng.dsp_state_bytes(),
+            ),
+            Err(_) => (0, bank.max_t60_s(), 0),
+        }
+    };
     println!("Preset ID         : {}", preset.preset_id);
     println!("Instrument ID     : {}", m.instrument_id);
     println!("Display Name      : {}", preset.display_name);
@@ -258,14 +430,22 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         preset.hertz_stick.max_impact_velocity_m_s
     );
     println!(
-        "Active Config     : quality={}, stochastic_enabled={}",
+        "Active Config     : quality={}, backend={}, stochastic_enabled={}",
         quality.as_str(),
+        backend.as_str(),
         stoch.enabled
     );
     println!(
-        "Implemented (CY6c): light, minimal-hertz, standard, full (SAV), stick, mallet, brush, sizzle, external-audio, hihat, stochastic A-E"
+        "Latency / Memory  : latency={} smp, tail={:.2} s, mode_bytes={}, state_bytes={}",
+        latency,
+        tail_s,
+        preset.mode_banks_memory_bytes(),
+        state_bytes
     );
-    println!("Deferred (CY6d/7) : f32/SIMD, wasm32 final, Functone Plugin ABI");
+    println!(
+        "Implemented (CY6d): f64-ref, f64, f32, light, minimal-hertz, standard, full (SAV), stick, mallet, brush, sizzle, external-audio, hihat, stochastic A-E"
+    );
+    println!("Deferred (CY7)    : Functone Plugin ABI");
     println!(
         "Provenance        : phase={}, license={}",
         m.provenance.origin_phase, m.provenance.license_status
@@ -276,8 +456,19 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 fn cmd_validate(args: &[String]) -> Result<(), String> {
     let path_str = args
         .first()
-        .ok_or_else(|| "usage: cymbalium validate <preset_or_mode.json>".to_string())?;
-    let path = PathBuf::from(path_str);
+        .ok_or_else(|| "usage: cymbalium validate <preset_or_id_or_mode.json>".to_string())?;
+    let mut presets_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--presets-dir" => {
+                presets_dir = Some(PathBuf::from(next_val(args, &mut i, "--presets-dir")?));
+            }
+            other => return Err(format!("unknown option '{other}' for validate")),
+        }
+        i += 1;
+    }
+    let path = resolve_preset_path(path_str, presets_dir.as_deref())?;
 
     if is_hihat_preset_file(&path)? {
         let hh = HiHatPreset::load_from_path(&path).map_err(|e| e.to_string())?;
@@ -363,10 +554,13 @@ fn parse_u64_arg(s: &str, flag: &str) -> Result<u64, String> {
 
 struct CliRenderFlags {
     mode_path: Option<PathBuf>,
+    mode_spec: Option<String>,
+    presets_dir: Option<PathBuf>,
     out_path: Option<PathBuf>,
     sample_rate: u32,
     block_size: usize,
     quality: QualityTier,
+    backend: ComputeBackend,
     strike_model: Option<StrikeModel>,
     stochastic: StochasticConfig,
     sizzle: SizzleConfig,
@@ -400,10 +594,13 @@ impl Default for CliRenderFlags {
     fn default() -> Self {
         Self {
             mode_path: None,
+            mode_spec: None,
+            presets_dir: None,
             out_path: None,
             sample_rate: 48_000,
             block_size: 512,
             quality: QualityTier::Light,
+            backend: ComputeBackend::F64Reference,
             strike_model: None,
             stochastic: StochasticConfig::off(),
             sizzle: SizzleConfig::off(),
@@ -439,7 +636,16 @@ impl CliRenderFlags {
     fn try_parse_shared(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
         match args[*i].as_str() {
             "--mode" | "--preset" => {
-                self.mode_path = Some(PathBuf::from(next_val(args, i, &args[*i])?));
+                let spec = next_val(args, i, &args[*i])?.to_string();
+                self.mode_spec = Some(spec.clone());
+                self.mode_path = Some(PathBuf::from(spec));
+            }
+            "--presets-dir" => {
+                self.presets_dir = Some(PathBuf::from(next_val(args, i, "--presets-dir")?));
+            }
+            "--backend" => {
+                self.backend = ComputeBackend::parse(next_val(args, i, "--backend")?)
+                    .map_err(|e| e.to_string())?;
             }
             "--out" => {
                 self.out_path = Some(PathBuf::from(next_val(args, i, "--out")?));
@@ -1012,10 +1218,12 @@ fn execute_render_full(
     brush: Option<BrushParams>,
     duration_s: f64,
 ) -> Result<(), String> {
-    let mode_path = f
-        .mode_path
-        .as_ref()
-        .ok_or_else(|| "missing required --mode <path>".to_string())?;
+    let mode_path = match (&f.mode_spec, &f.mode_path) {
+        (Some(spec), _) => resolve_preset_path(spec, f.presets_dir.as_deref())?,
+        (None, Some(p)) => p.clone(),
+        (None, None) => return Err("missing required --mode <path>".to_string()),
+    };
+    let mode_path = &mode_path;
     let out_path = f
         .out_path
         .as_ref()
@@ -1030,8 +1238,10 @@ fn execute_render_full(
                 "quality 'full' nonlinear SAV is not applicable to Dual-Shell Hi-Hat".into(),
             );
         }
+        let t_load = Instant::now();
         let hh_preset = HiHatPreset::load_from_path(mode_path).map_err(|e| e.to_string())?;
         let mut hh_cfg = HiHatConfig::new(f.sample_rate);
+        hh_cfg.backend = f.backend;
         hh_cfg.pedal_chick_character = f
             .chick_char
             .unwrap_or(hh_preset.params.default_pedal_chick_character);
@@ -1045,6 +1255,7 @@ fn execute_render_full(
         hh_cfg.output_gain_override = f.gain_override;
 
         let mut eng = HiHatEngine::new(&hh_preset, hh_cfg).map_err(|e| e.to_string())?;
+        let load_time_s = t_load.elapsed().as_secs_f64();
         let t0 = Instant::now();
         eng.set_pedal_trajectory(pedal_points)
             .map_err(|e| e.to_string())?;
@@ -1072,16 +1283,28 @@ fn execute_render_full(
         };
         maybe_write_normalized(out_path, &audio, f.sample_rate, f.norm_dbfs)?;
         if let Some(dp) = &f.diag_out {
-            write_hihat_diagnostics_json(dp, &hh_preset.preset_id, &eng, elapsed_s, rtf, &stats)?;
+            write_hihat_diagnostics_json(
+                dp,
+                &hh_preset.preset_id,
+                &eng,
+                f.backend,
+                load_time_s,
+                elapsed_s,
+                rtf,
+                hh_preset.mode_banks_memory_bytes(),
+                &stats,
+            )?;
         }
         println!(
-            "Rendered {} | id={} (hihat) | modes={}+{} | sr={} Hz | dur={:.3} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | rim_impacts={} | chicks={}",
+            "Rendered {} | id={} (hihat) | backend={} | modes={}+{} | sr={} Hz | dur={:.3} s | load={:.4} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | rim_impacts={} | chicks={}",
             out_path.display(),
             hh_preset.preset_id,
+            f.backend.as_str(),
             eng.top_mode_count(),
             eng.bottom_mode_count(),
             f.sample_rate,
             duration_s,
+            load_time_s,
             elapsed_s,
             rtf,
             stats.peak_dbfs,
@@ -1093,8 +1316,10 @@ fn execute_render_full(
     }
 
     // Single-Shell Cymbal (Ride / Crash / Plate)
+    let t_load = Instant::now();
     let preset = CymbalPreset::load_from_path(mode_path).map_err(|e| e.to_string())?;
     let mut cfg = CymbalEngineConfig::new(f.sample_rate, f.quality);
+    cfg.backend = f.backend;
     cfg.strike_model = f.strike_model;
     cfg.stochastic = f.stochastic.clone();
     cfg.sizzle = f.sizzle.clone();
@@ -1108,6 +1333,7 @@ fn execute_render_full(
     cfg.sav_relaxation_override = f.sav_gamma;
 
     let mut engine = CymbalEngine::new(&preset, cfg).map_err(|e| e.to_string())?;
+    let load_time_s = t_load.elapsed().as_secs_f64();
 
     let t0 = Instant::now();
     engine.schedule_strikes(events).map_err(|e| e.to_string())?;
@@ -1156,14 +1382,23 @@ fn execute_render_full(
     };
     maybe_write_normalized(out_path, &audio, f.sample_rate, f.norm_dbfs)?;
     if let Some(dp) = &f.diag_out {
-        write_diagnostics_json(dp, &engine, elapsed_s, rtf, &stats)?;
+        write_diagnostics_json(
+            dp,
+            &engine,
+            load_time_s,
+            elapsed_s,
+            rtf,
+            preset.mode_banks_memory_bytes(),
+            &stats,
+        )?;
     }
 
     println!(
-        "Rendered {} | id={} | quality={} | strike={} | stoch={} | sizzle={} | modes={} (muted={}) | sr={} Hz | dur={:.3} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | clipped={}",
+        "Rendered {} | id={} | quality={} | backend={} | strike={} | stoch={} | sizzle={} | modes={} (muted={}) | sr={} Hz | dur={:.3} s | load={:.4} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | clipped={}",
         out_path.display(),
         engine.bank().manifest.instrument_id,
         engine.quality().as_str(),
+        engine.backend().as_str(),
         engine.strike_model().as_str(),
         if f.stochastic.enabled { "on" } else { "off" },
         if f.sizzle.is_active() { "on" } else { "off" },
@@ -1171,6 +1406,7 @@ fn execute_render_full(
         engine.muted_above_nyquist(),
         f.sample_rate,
         duration_s,
+        load_time_s,
         elapsed_s,
         rtf,
         stats.peak_dbfs,
@@ -1214,17 +1450,25 @@ fn atomic_write_text(path: &Path, s: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_hihat_diagnostics_json(
     path: &Path,
     preset_id: &str,
     eng: &HiHatEngine,
+    backend: ComputeBackend,
+    load_time_s: f64,
     elapsed_s: f64,
     rtf: f64,
+    mode_bank_bytes: usize,
     stats: &AudioStats,
 ) -> Result<(), String> {
     let d = eng.diagnostics();
     let s = format!(
-        "{{\n  \"instrument_id\": \"{preset_id}\",\n  \"family\": \"hihat\",\n  \"render_time_s\": {elapsed_s:.6},\n  \"rtf\": {rtf:.6},\n  \"peak\": {:.9},\n  \"rms\": {:.9},\n  \"all_finite\": {},\n  \"clipped\": {},\n  \"hihat\": {{\n    \"min_stick_force_n\": {:.6},\n    \"min_rim_force_n\": {:.6},\n    \"peak_stick_force_n\": {:.4},\n    \"peak_rim_force_n\": {:.4},\n    \"total_rim_impacts\": {},\n    \"chick_events_detected\": {},\n    \"pedal_chick_character\": {:.3},\n    \"total_rim_impulse_ns\": {:.6},\n    \"total_stick_impulse_ns\": {:.6}\n  }}\n}}\n",
+        "{{\n  \"instrument_id\": \"{preset_id}\",\n  \"family\": \"hihat\",\n  \"backend\": \"{}\",\n  \"latency_samples\": {},\n  \"estimated_tail_s\": {:.4},\n  \"mode_bank_bytes\": {mode_bank_bytes},\n  \"dsp_state_bytes\": {},\n  \"load_time_s\": {load_time_s:.6},\n  \"render_time_s\": {elapsed_s:.6},\n  \"rtf\": {rtf:.6},\n  \"peak\": {:.9},\n  \"rms\": {:.9},\n  \"all_finite\": {},\n  \"clipped\": {},\n  \"hihat\": {{\n    \"min_stick_force_n\": {:.6},\n    \"min_rim_force_n\": {:.6},\n    \"peak_stick_force_n\": {:.4},\n    \"peak_rim_force_n\": {:.4},\n    \"total_rim_impacts\": {},\n    \"chick_events_detected\": {},\n    \"pedal_chick_character\": {:.3},\n    \"total_rim_impulse_ns\": {:.6},\n    \"total_stick_impulse_ns\": {:.6}\n  }}\n}}\n",
+        backend.as_str(),
+        eng.latency_samples(),
+        eng.estimated_tail_s(),
+        eng.dsp_state_bytes(),
         stats.peak,
         stats.rms,
         stats.all_finite,
@@ -1242,11 +1486,14 @@ fn write_hihat_diagnostics_json(
     atomic_write_text(path, &s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_diagnostics_json(
     path: &Path,
     engine: &CymbalEngine,
+    load_time_s: f64,
     elapsed_s: f64,
     rtf: f64,
+    mode_bank_bytes: usize,
     stats: &AudioStats,
 ) -> Result<(), String> {
     let sd = engine.stochastic_diagnostics();
@@ -1263,9 +1510,27 @@ fn write_diagnostics_json(
         engine.quality().as_str()
     ));
     s.push_str(&format!(
+        "  \"backend\": \"{}\",\n",
+        engine.backend().as_str()
+    ));
+    s.push_str(&format!(
         "  \"strike_model\": \"{}\",\n",
         engine.strike_model().as_str()
     ));
+    s.push_str(&format!(
+        "  \"latency_samples\": {},\n",
+        engine.latency_samples()
+    ));
+    s.push_str(&format!(
+        "  \"estimated_tail_s\": {:.4},\n",
+        engine.estimated_tail_s()
+    ));
+    s.push_str(&format!("  \"mode_bank_bytes\": {mode_bank_bytes},\n"));
+    s.push_str(&format!(
+        "  \"dsp_state_bytes\": {},\n",
+        engine.dsp_state_bytes()
+    ));
+    s.push_str(&format!("  \"load_time_s\": {load_time_s:.6},\n"));
     s.push_str(&format!("  \"render_time_s\": {elapsed_s:.6},\n"));
     s.push_str(&format!("  \"rtf\": {rtf:.6},\n"));
     s.push_str(&format!("  \"peak\": {:.9},\n", stats.peak));

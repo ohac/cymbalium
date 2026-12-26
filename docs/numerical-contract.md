@@ -1,10 +1,10 @@
-# Cymbalium Numerical Contract (CY6a `f64` Scalar Reference)
+# Cymbalium Numerical Contract (CY6d `f64-ref` / `f64` / `f32` / WASM)
 
-This document establishes the exact mathematical and numerical contract for `cymbalium-core` in **CY6a**, building on `cymbal-lab/docs/CY6-rust-contract.md` and clarifying details discovered during CY6a implementation.
+This document defines the exact mathematical and numerical contract for `cymbalium-core` **`0.4.0-cy6d`**, extending CY6a's `f64` scalar reference contract with Tier 2 tolerances for Safe Rust `F64Optimized`, hybrid-precision `F32`, and `wasm32-unknown-unknown` (Scalar & SIMD128).
 
 ## 1. Modal State Variable & Mass Normalization
 
-- **Modal coordinates**: Eigenmodes are mass-normalized ($\mathbf{\Phi}^T \mathbf{M} \mathbf{\Phi} = \mathbf{I}$, unit modal mass $m_k \equiv 1$ in generalized coordinates; total physical shell mass `shell_mass_kg` is stored explicitly in the manifest for CY6b bidirectional Hertz contact scaling $1/\sqrt{M_{\text{shell}}}$).
+- **Modal coordinates**: Eigenmodes are mass-normalized ($\mathbf{\Phi}^T \mathbf{M} \mathbf{\Phi} = \mathbf{I}$, unit modal mass $m_k \equiv 1$ in generalized coordinates; total physical shell mass `shell_mass_kg` is stored explicitly in the manifest for bidirectional Hertz contact scaling $1/\sqrt{M_{\text{shell}}}$).
 - **Continuous ODE per mode $k$**:
   $$\ddot{q}_k(t) + 2\sigma_k \dot{q}_k(t) + \omega_{0,k}^2 q_k(t) = u_k(t), \qquad \omega_{0,k} = 2\pi f_k, \quad 0 < \sigma_k < \omega_{0,k}$$
 - **Decay rate and $T_{60}$**:
@@ -24,27 +24,33 @@ At each sample index $n = 0, 1, 2, \dots$:
 2. $y[n] = g_{\text{out}} \sum_{k \in \text{active}} \operatorname{Re}\bigl(\gamma_k z_k[n+1]\bigr)$, where
    $$\gamma_k = R_k \left(1 - i \frac{\sigma_k}{\omega_{d,k}}\right) e^{i \theta_{0,k}}$$
 
-**Clarification vs `cymbal-lab/docs/CY6-rust-contract.md`**:
-- Note that `y[n]` is read **after** advancing `z[n] -> z[n+1]` with `u[n]`. This matches Python `ModalResonatorBank.process_events` (lines 240–245 and `_process_free_decay_aligned`), eliminating any 1-sample phase offset between Python and Rust.
-- **Unidirectional strike force**:
-  $u_k[n] = \sum_{\text{active strikes } s} \phi_k(r_s, \theta_s) \, e_k \, F_s[n]$, where $F_s[n]$ is the skewed $\sin^{1.5}(\pi u^{\text{skew}})$ pulse normalized so $\sum_n F_s[n]\Delta t = v^{1.35}$, and pulse sample length uses IEEE-754 round-half-to-even (`round_ties_even()`), matching Python's `round()` identically!
-
 ## 3. Sample Rate Change Contract
 
 - Supported range: `8,000 Hz <= sample_rate <= 384,000 Hz`.
-- Poles $(a_k, b_k)$ are recomputed analytically from physical $(f_k, \sigma_k)$ at the target `sample_rate` (preserving physical frequencies and $T_{60}$ independently of sample rate!).
-- **Nyquist safety guard**: Any mode with $f_k \ge 0.495 \, f_s$ is deterministically muted (excluded from `active_indices` and counted in `muted_above_nyquist()`) so aliasing/foldback never occurs when rendering a 48 kHz mode bank at e.g. 44.1 kHz or 22.05 kHz.
+- Poles $(a_k, b_k)$ are recomputed analytically from physical $(f_k, \sigma_k)$ at the target `sample_rate`.
+- **Nyquist safety guard**: Modes with $f_k \ge 0.495 \, f_s$ are deterministically muted (`muted_above_nyquist()`).
 
 ## 4. Block-Size Invariance
 
-- `LinearModalEngine::render_block(&mut [f64])` advances strictly sample-by-sample using an internal `sample_clock: u64`.
-- Rendering `N` samples in one call is **bit-for-bit identical** to rendering `N` samples across any partition of arbitrary chunk sizes (`1, 37, 64, 73, 128, 513, 4096`).
+- All three compute backends (`F64Reference`, `F64Optimized`, `F32`) are **bit-for-bit independent** of host `render_block` buffer partitioning:
+  - Internal tiles in `LinearModalEngine` and `DeterministicHertz` are anchored to the absolute `sample_clock % 64`.
+  - Stochastic control updates use fixed internal quantum `control_block_samples = 48`.
+  - `F32` subnormal flushing (`|z| < 1e-24`) is anchored to absolute clock boundaries (`% 64`, control quantum boundary, or `% 1024` in Hi-Hat), never host block ends.
 
-## 5. Reproducibility Tiers & Floating-Point Tolerances
+## 5. Precision Partitioning (`ComputeBackend::F32`)
 
-1. **Same-target reproducibility (Tier 1 — Mandatory)**:
-   - Identical binary, mode bank, events, and sample rate produce **bit-for-bit identical** `f64` arrays and 24-bit PCM WAV SHA-256 across repeated runs and arbitrary block sizes.
-2. **Python (`f64`) vs Rust (`f64` scalar, CY6a reference)**:
-   - Expected 24-bit PCM WAV SNR: **$> 125\text{ dB}$** (limited essentially by 24-bit quantization floor ~`-144 dB` / 1 LSB $\approx 1.19 \times 10^{-7}$), max sample error $< 5 \times 10^{-7}$, Peak difference $< 0.001\text{ dB}$, dominant frequency difference $= 0.0\text{ Hz}$, $T_{60}$ difference $< 0.001\text{ s}$.
-3. **Cross-target Native vs WASM (Tier 2 — CY6d preparation)**:
-   - Identical code across architectures may differ in ULP rounding due to FMA contraction or platform `libm` (`sin`/`cos`/`exp`). Cross-target verification uses quantitative SNR thresholds (`> 100 dB` for `f64`, `> 75 dB` for future `f32` SIMD) rather than assuming cross-platform bit equality.
+To preserve physical stability while enabling SIMD auto-vectorization:
+- **Kept in `f64`**: ZOH pole computation (`exp`/`sin`/`cos`), frequency/decay prewarping, bidirectional Hertz + Lankarani–Nikravesh contact integration, OU/Givens control updates, PRNG draws, Hi-Hat Pedal Chick envelopes, and SAV scalar energy/Sherman–Morrison solver.
+- **Accelerated in `f32`**: Modal free-decay / multi-drive state updates (`modal_free_decay_accum_f32`, `modal_multi_drive_block_f32`, `modal_step_readout_f32`), dot products (`dot_chunked_f32`), and low-rank SAV tensor contractions (`sav_eval_potential_and_grad_hybrid_f32`).
+- **Subnormal threshold**: `F32_SUBNORMAL_FLUSH = 1.0e-24` (below `-480 dBFS`).
+
+## 6. Reproducibility Tiers & Verified Thresholds
+
+| Tier | Comparison | Verified Result (`0.4.0-cy6d`) |
+|---|---|---|
+| **Tier 1** | `F64Reference` vs CY6b / CY6c WAV SHA-256 | **Bit-exact match** (`B01`, `N01`, disk `20/20` CY6b + `62/62` CY6c) |
+| **Tier 2A** | `F64Optimized` vs `F64Reference` | **SNR = 999 dB** (PCM24 identical) on `D01`, `D02`, `D04`, `D06` |
+| **Tier 2B** | `F32` vs `F64Reference` | `D06` SAV: **121.43 dB** (rel. SAV energy err `1.25e-10`); `D02/D03/D07` Stoch: **94–96 dB**; `D10` Mallet: **76.49 dB**; `D01` Det. Hertz: **65.49 dB** (`ΔRMS 0.0000 dB`, `ΔCentroid 0.00 Hz`, phase drift only); `D05` Chick: **69.87 dB**; `D04` Hi-Hat Groove: **16.51 dB** (`ΔRMS -0.0016 dB`, `ΔCentroid -0.95 Hz`, chaotic rim-slap timing divergence) |
+| **Tier 2C** | Native vs WASM Scalar / SIMD128 (`wasm32-unknown-unknown`) | Standard Ride `f64-ref`: **118.81 dB**; Standard Ride `f32`: **118.81 dB**; Full SAV Crash `f32`: **110.01 dB** (`ΔRMS +0.00000 dB`) |
+
+Note: Cross-target `f32` / `f64` outputs may differ in trailing ULPs due to platform `libm` and FMA contraction; Tier 2 verifies quantitative SNR, RMS, spectral centroid, band energy, and SAV energy balance rather than cross-platform bit equality.

@@ -28,6 +28,9 @@ use crate::exciters::{
 use crate::filter::{butter_bandpass_sos, SosFilter, StreamingDecimator};
 use crate::hertz::{stick_stiffness_for_hardness, HertzStickParams};
 use crate::json::{parse_json, JsonValue};
+use crate::kernels::{
+    dot_chunked_f32, dot_chunked_f64, flush_subnormals_f32, modal_step_readout_f32, ComputeBackend,
+};
 use crate::mode_bank::ModeBank;
 use crate::prng::{
     event_uniform_signed, Xoshiro256PlusPlus, DOMAIN_HIHAT_CHICK, DOMAIN_HIHAT_OPEN_SHIM,
@@ -261,6 +264,40 @@ impl HiHatPreset {
             params,
         })
     }
+
+    /// Load a Dual-Shell Hi-Hat preset purely from in-memory JSON & binary slices (zero filesystem I/O, WASM-ready!).
+    pub fn from_memory(
+        preset_json: &str,
+        top_manifest_json: &str,
+        top_bin: &[u8],
+        bottom_manifest_json: &str,
+        bottom_bin: &[u8],
+    ) -> Result<Self> {
+        let root = parse_json(preset_json)?;
+        let top_bank = ModeBank::from_manifest_json_and_bytes(top_manifest_json, top_bin)?;
+        let bottom_bank = ModeBank::from_manifest_json_and_bytes(bottom_manifest_json, bottom_bin)?;
+        let params = if let Some(pobj) = root.get("hihat_params") {
+            HiHatPairParams::from_json(pobj)?
+        } else {
+            HiHatPairParams::default()
+        };
+        Ok(Self {
+            preset_id: root.req_str("preset_id")?,
+            display_name: root.req_str("display_name")?,
+            description: root
+                .opt_str("description")?
+                .unwrap_or("Dual-Shell 14\" Hi-Hat")
+                .to_owned(),
+            top_bank,
+            bottom_bank,
+            params,
+        })
+    }
+
+    /// Approximate total in-memory footprint of both Hi-Hat mode banks [bytes].
+    pub fn mode_banks_memory_bytes(&self) -> usize {
+        self.top_bank.memory_bytes() + self.bottom_bank.memory_bytes()
+    }
 }
 
 /// Runtime configuration for `HiHatEngine`.
@@ -274,6 +311,8 @@ pub struct HiHatConfig {
     pub chick_seed: u64,
     pub choke_time_s: Option<f64>,
     pub output_gain_override: Option<f64>,
+    /// Explicit arithmetic backend (`F64Reference`, `F64Optimized`, or `F32`).
+    pub backend: ComputeBackend,
 }
 
 impl HiHatConfig {
@@ -285,7 +324,13 @@ impl HiHatConfig {
             chick_seed: 5510,
             choke_time_s: None,
             output_gain_override: None,
+            backend: ComputeBackend::F64Reference,
         }
+    }
+
+    pub fn with_backend(mut self, backend: ComputeBackend) -> Self {
+        self.backend = backend;
+        self
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -526,11 +571,49 @@ pub struct HiHatEngine {
     phi_rim_b: Vec<Vec<f64>>,
     rim_tilt_offset: Vec<f64>,
 
-    // Continuous dual-shell modal states (SI units)
+    // Continuous dual-shell modal states (SI units, f64)
     zt_re: Vec<f64>,
     zt_im: Vec<f64>,
     zb_re: Vec<f64>,
     zb_im: Vec<f64>,
+
+    // Preallocated scratch buffers (zero per-step heap allocations in optimized/f32 paths!)
+    qt_buf: Vec<f64>,
+    vt_buf: Vec<f64>,
+    qb_buf: Vec<f64>,
+    vb_buf: Vec<f64>,
+    drive_t_buf: Vec<f64>,
+    drive_b_buf: Vec<f64>,
+
+    // Optional f32 modal state & basis buffers (populated when `cfg.backend == ComputeBackend::F32`)
+    a_t_re_f32: Vec<f32>,
+    a_t_im_f32: Vec<f32>,
+    b_t_re_f32: Vec<f32>,
+    b_t_im_f32: Vec<f32>,
+    g_t_re_f32: Vec<f32>,
+    g_t_im_f32: Vec<f32>,
+    inv_wd_t_f32: Vec<f32>,
+    s_over_wd_t_f32: Vec<f32>,
+    a_b_re_f32: Vec<f32>,
+    a_b_im_f32: Vec<f32>,
+    b_b_re_f32: Vec<f32>,
+    b_b_im_f32: Vec<f32>,
+    g_b_re_f32: Vec<f32>,
+    g_b_im_f32: Vec<f32>,
+    inv_wd_b_f32: Vec<f32>,
+    s_over_wd_b_f32: Vec<f32>,
+    phi_rim_t_f32: Vec<Vec<f32>>,
+    phi_rim_b_f32: Vec<Vec<f32>>,
+    zt_re_f32: Vec<f32>,
+    zt_im_f32: Vec<f32>,
+    zb_re_f32: Vec<f32>,
+    zb_im_f32: Vec<f32>,
+    qt_buf_f32: Vec<f32>,
+    vt_buf_f32: Vec<f32>,
+    qb_buf_f32: Vec<f32>,
+    vb_buf_f32: Vec<f32>,
+    drive_t_f32: Vec<f32>,
+    drive_b_f32: Vec<f32>,
 
     // Pedal trajectory & dynamic state
     pedal_points: Vec<PedalControlPoint>,
@@ -637,6 +720,47 @@ impl HiHatEngine {
             ..Default::default()
         };
 
+        let is_f32 = cfg.backend == ComputeBackend::F32;
+        let to_f32 = |v: &[f64]| -> Vec<f32> {
+            if is_f32 {
+                v.iter().map(|&x| x as f32).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let a_t_re_f32 = to_f32(&top_basis.a_re);
+        let a_t_im_f32 = to_f32(&top_basis.a_im);
+        let b_t_re_f32 = to_f32(&top_basis.b_re);
+        let b_t_im_f32 = to_f32(&top_basis.b_im);
+        let g_t_re_f32 = to_f32(&top_basis.g_re);
+        let g_t_im_f32 = to_f32(&top_basis.g_im);
+        let inv_wd_t_f32 = to_f32(&top_basis.inv_wd);
+        let s_over_wd_t_f32 = to_f32(&top_basis.s_over_wd);
+        let a_b_re_f32 = to_f32(&bot_basis.a_re);
+        let a_b_im_f32 = to_f32(&bot_basis.a_im);
+        let b_b_re_f32 = to_f32(&bot_basis.b_re);
+        let b_b_im_f32 = to_f32(&bot_basis.b_im);
+        let g_b_re_f32 = to_f32(&bot_basis.g_re);
+        let g_b_im_f32 = to_f32(&bot_basis.g_im);
+        let inv_wd_b_f32 = to_f32(&bot_basis.inv_wd);
+        let s_over_wd_b_f32 = to_f32(&bot_basis.s_over_wd);
+        let phi_rim_t_f32 = if is_f32 {
+            phi_rim_t
+                .iter()
+                .map(|r| r.iter().map(|&x| x as f32).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let phi_rim_b_f32 = if is_f32 {
+            phi_rim_b
+                .iter()
+                .map(|r| r.iter().map(|&x| x as f32).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             top_bank: preset.top_bank.clone(),
             bot_bank: preset.bottom_bank.clone(),
@@ -659,6 +783,40 @@ impl HiHatEngine {
             zt_im: vec![0.0; mt],
             zb_re: vec![0.0; mb],
             zb_im: vec![0.0; mb],
+            qt_buf: vec![0.0; mt],
+            vt_buf: vec![0.0; mt],
+            qb_buf: vec![0.0; mb],
+            vb_buf: vec![0.0; mb],
+            drive_t_buf: vec![0.0; mt],
+            drive_b_buf: vec![0.0; mb],
+            a_t_re_f32,
+            a_t_im_f32,
+            b_t_re_f32,
+            b_t_im_f32,
+            g_t_re_f32,
+            g_t_im_f32,
+            inv_wd_t_f32,
+            s_over_wd_t_f32,
+            a_b_re_f32,
+            a_b_im_f32,
+            b_b_re_f32,
+            b_b_im_f32,
+            g_b_re_f32,
+            g_b_im_f32,
+            inv_wd_b_f32,
+            s_over_wd_b_f32,
+            phi_rim_t_f32,
+            phi_rim_b_f32,
+            zt_re_f32: if is_f32 { vec![0.0; mt] } else { Vec::new() },
+            zt_im_f32: if is_f32 { vec![0.0; mt] } else { Vec::new() },
+            zb_re_f32: if is_f32 { vec![0.0; mb] } else { Vec::new() },
+            zb_im_f32: if is_f32 { vec![0.0; mb] } else { Vec::new() },
+            qt_buf_f32: if is_f32 { vec![0.0; mt] } else { Vec::new() },
+            vt_buf_f32: if is_f32 { vec![0.0; mt] } else { Vec::new() },
+            qb_buf_f32: if is_f32 { vec![0.0; mb] } else { Vec::new() },
+            vb_buf_f32: if is_f32 { vec![0.0; mb] } else { Vec::new() },
+            drive_t_f32: if is_f32 { vec![0.0; mt] } else { Vec::new() },
+            drive_b_f32: if is_f32 { vec![0.0; mb] } else { Vec::new() },
             pedal_points: Vec::new(),
             prev_gap_m: 0.015,
             rim_in_contact: vec![false; nc],
@@ -688,6 +846,70 @@ impl HiHatEngine {
 
     pub fn sample_rate(&self) -> u32 {
         self.cfg.sample_rate
+    }
+
+    pub fn backend(&self) -> ComputeBackend {
+        self.cfg.backend
+    }
+
+    /// Causal processing latency [audio samples] (`12` when `oversample == 2`, `0` when `1`).
+    pub fn latency_samples(&self) -> usize {
+        if self.params.oversample > 1 {
+            12
+        } else {
+            0
+        }
+    }
+
+    /// Estimated natural open decay tail length [s].
+    pub fn estimated_tail_s(&self) -> f64 {
+        self.top_bank.max_t60_s().max(self.bot_bank.max_t60_s())
+    }
+
+    /// Runtime DSP state footprint (excluding Top/Bottom `ModeBank`s) [bytes].
+    pub fn dsp_state_bytes(&self) -> usize {
+        let mt = self.top_basis.len();
+        let mb = self.bot_basis.len();
+        let nc = self.phi_rim_t.len();
+        let f64_elems = (mt + mb) * (8 + 5 + nc);
+        let f32_elems = self.zt_re_f32.len() * 13
+            + self.zb_re_f32.len() * 13
+            + self.phi_rim_t_f32.len() * mt
+            + self.phi_rim_b_f32.len() * mb;
+        f64_elems * 8 + f32_elems * 4
+    }
+
+    /// Schedule a strike at `sample_offset` audio samples relative to current clock.
+    pub fn schedule_strike_at_offset(
+        &mut self,
+        sample_offset: usize,
+        event: &StrikeEvent,
+    ) -> Result<()> {
+        let ov = self.params.oversample as u64;
+        let audio_clock = self.int_clock / ov;
+        let mut ev = event.clone();
+        ev.time_s = ((audio_clock + (sample_offset as u64)) as f64) / (self.cfg.sample_rate as f64);
+        self.schedule_strike(&ev)
+    }
+
+    /// Trigger hand Choke at `sample_offset` audio samples relative to current clock.
+    pub fn trigger_choke_at_offset(&mut self, sample_offset: usize) {
+        let ov = self.params.oversample as u64;
+        self.choke_step = Some(self.int_clock + (sample_offset as u64) * ov);
+    }
+
+    /// Render the next `out.len()` audio-rate samples into an `f32` buffer (zero heap allocs!).
+    pub fn render_block_f32(&mut self, out: &mut [f32]) {
+        let mut tmp = [0.0_f64; 64];
+        let mut pos = 0;
+        while pos < out.len() {
+            let chunk = (out.len() - pos).min(64);
+            self.render_block(&mut tmp[..chunk]);
+            for i in 0..chunk {
+                out[pos + i] = tmp[i] as f32;
+            }
+            pos += chunk;
+        }
     }
 
     pub fn top_mode_count(&self) -> usize {
@@ -784,6 +1006,10 @@ impl HiHatEngine {
         self.zt_im.fill(0.0);
         self.zb_re.fill(0.0);
         self.zb_im.fill(0.0);
+        self.zt_re_f32.fill(0.0);
+        self.zt_im_f32.fill(0.0);
+        self.zb_re_f32.fill(0.0);
+        self.zb_im_f32.fill(0.0);
         self.rim_in_contact.fill(false);
         self.legacy_chick_triggered = false;
         self.cy55_chick_armed = true;
@@ -967,15 +1193,50 @@ impl HiHatEngine {
     pub fn render_block(&mut self, out: &mut [f64]) {
         let ov = self.params.oversample;
         let mut ov_buf = [0.0_f64; 4];
-        for slot in out.iter_mut() {
-            for sub in ov_buf.iter_mut().take(ov) {
-                *sub = self.step_internal_sample();
+        match self.cfg.backend {
+            ComputeBackend::F64Reference => {
+                for slot in out.iter_mut() {
+                    for sub in ov_buf.iter_mut().take(ov) {
+                        *sub = self.step_internal_sample();
+                    }
+                    let mut y = self.decimator.decimate_step(&ov_buf[..ov]) * self.output_gain;
+                    if self.brush_state.is_some() {
+                        y += self.step_brush_audio_sample() * self.output_gain;
+                    }
+                    *slot = y;
+                }
             }
-            let mut y = self.decimator.decimate_step(&ov_buf[..ov]) * self.output_gain;
-            if self.brush_state.is_some() {
-                y += self.step_brush_audio_sample() * self.output_gain;
+            ComputeBackend::F64Optimized => {
+                for slot in out.iter_mut() {
+                    for sub in ov_buf.iter_mut().take(ov) {
+                        *sub = self.step_internal_sample_f64_opt();
+                    }
+                    let mut y = self.decimator.decimate_step(&ov_buf[..ov]) * self.output_gain;
+                    if self.brush_state.is_some() {
+                        y += self.step_brush_audio_sample() * self.output_gain;
+                    }
+                    *slot = y;
+                }
             }
-            *slot = y;
+            ComputeBackend::F32 => {
+                for slot in out.iter_mut() {
+                    for sub in ov_buf.iter_mut().take(ov) {
+                        *sub = self.step_internal_sample_f32();
+                    }
+                    let mut y = self.decimator.decimate_step(&ov_buf[..ov]) * self.output_gain;
+                    if self.brush_state.is_some() {
+                        y += self.step_brush_audio_sample() * self.output_gain;
+                    }
+                    *slot = y;
+                    // Subnormal flush anchored to the absolute internal clock (block-size invariant).
+                    if self.int_clock % 1024 < (ov as u64) {
+                        flush_subnormals_f32(&mut self.zt_re_f32);
+                        flush_subnormals_f32(&mut self.zt_im_f32);
+                        flush_subnormals_f32(&mut self.zb_re_f32);
+                        flush_subnormals_f32(&mut self.zb_im_f32);
+                    }
+                }
+            }
         }
     }
 
@@ -1531,6 +1792,785 @@ impl HiHatEngine {
                     }
                 }
                 let hi_rms = hi_sq.sqrt();
+                if hi_rms > 1e-6 {
+                    y_tot += 0.0030 * self.cfg.open_shimmer * (hi_rms / 0.03).min(1.2) * os_raw;
+                }
+            }
+        }
+
+        self.int_clock = n + 1;
+        y_tot
+    }
+
+    /// Shared zero-allocation helper advancing streaming CY5.5 Pedal Chick voices.
+    fn advance_active_chicks(
+        &mut self,
+        f_rim_tot: &mut [f64; 16],
+        any_rim_force: &mut bool,
+    ) -> (f64, f64) {
+        let dt = self.dt;
+        let mut chick_direct_sample = 0.0_f64;
+        let mut relax_factor = 1.0_f64;
+        if self.cfg.pedal_chick_character <= 1e-6 || self.active_chicks.is_empty() {
+            return (0.0, 1.0);
+        }
+        let hf_scrape = self.sos_hf.process(self.rng_chick.next_normal_f64()) * self.sos_hf_scale;
+        let lo_puff = self.sos_lo.process(self.rng_chick.next_normal_f64()) * self.sos_lo_scale;
+        let air_chk = self.sos_air.process(self.rng_chick.next_normal_f64()) * self.sos_air_scale;
+
+        for ch in &mut self.active_chicks {
+            let t_loc = (ch.elapsed_steps as f64) * dt;
+            if ch.elapsed_steps < ch.exciter_len_steps {
+                let t_peak = 0.0175_f64;
+                let rise_env = if t_loc < t_peak {
+                    (t_loc / t_peak).powf(1.8)
+                } else {
+                    (-(t_loc - t_peak) / 0.022).exp()
+                };
+                let hf_pos = hf_scrape.max(0.0);
+                for (j, &t_hit) in ch.rim_hit_times_s.iter().enumerate() {
+                    let dt_j = t_loc - t_hit;
+                    let pulse_j = if (0.0..=0.0014).contains(&dt_j) {
+                        (PI * dt_j / 0.0014).sin().powi(2)
+                    } else {
+                        0.0
+                    };
+                    let f_j =
+                        ch.char_amt * ch.vel_scale * (14.0 * pulse_j + 6.5 * rise_env * hf_pos);
+                    if f_j > 0.0 {
+                        f_rim_tot[j] += f_j;
+                        *any_rim_force = true;
+                        if f_j > self.diag.peak_rim_force_n {
+                            self.diag.peak_rim_force_n = f_j;
+                        }
+                        self.diag.total_rim_impulse_ns += f_j * dt;
+                    }
+                }
+
+                let lo_env = (-0.5 * ((t_loc - 0.018) / 0.0065).powi(2)).exp()
+                    * (1.0 - (-t_loc / 0.004).exp());
+                let air_env = if t_loc < 0.0185 {
+                    (t_loc / 0.0185).powf(2.1)
+                } else {
+                    (-(t_loc - 0.0185) / 0.028).exp()
+                };
+                chick_direct_sample += ch.char_amt
+                    * ch.vel_scale
+                    * (0.0210 * lo_env * lo_puff + 0.0195 * air_env * air_chk);
+            }
+
+            if ch.elapsed_steps < ch.relax_len_steps {
+                let rf = 1.0 - 0.45 * (-t_loc / 0.085).exp();
+                if rf < relax_factor {
+                    relax_factor = rf;
+                }
+            }
+            ch.elapsed_steps += 1;
+        }
+        self.active_chicks
+            .retain(|c| c.elapsed_steps < c.relax_len_steps.max(c.exciter_len_steps));
+        (chick_direct_sample, relax_factor)
+    }
+
+    /// Zero-allocation, precomputed-`q/v` Safe Rust `F64Optimized` Hi-Hat step.
+    fn step_internal_sample_f64_opt(&mut self) -> f64 {
+        let n = self.int_clock;
+        let dt = self.dt;
+        let mt = self.top_basis.len();
+        let mb = self.bot_basis.len();
+        let nc = self.params.num_rim_points.min(16);
+        let choked = self.choke_step.is_some_and(|c| n >= c);
+        let use_cy55_chick = self.cfg.pedal_chick_character > 1e-6;
+        let use_open_shim = self.cfg.open_shimmer > 1e-6;
+
+        let t_now = (n as f64) * dt;
+        let g_n = self.eval_gap_m(t_now);
+        let dg_n = if n == 0 {
+            (self.eval_gap_m(dt) - g_n) / dt
+        } else {
+            (g_n - self.prev_gap_m) / dt
+        };
+        self.prev_gap_m = g_n;
+
+        // 1. Activate scheduled sticks
+        while let Some(front) = self.queued_sticks.first() {
+            if front.start_step > n {
+                break;
+            }
+            let q = self.queued_sticks.remove(0);
+            if q.start_step != n {
+                continue;
+            }
+            let phi_stick =
+                self.top_basis
+                    .spatial_si(&self.top_bank, q.event.radius_norm, q.event.angle_rad);
+            let mut w_imp = 0.0_f64;
+            let mut wdot_imp = 0.0_f64;
+            for (k, &phi_k) in phi_stick.iter().enumerate().take(mt) {
+                let qk = -self.zt_im[k] * self.top_basis.inv_wd[k];
+                let vk = self.zt_re[k] + self.top_basis.s_over_wd[k] * self.zt_im[k];
+                w_imp += phi_k * qk;
+                wdot_imp += phi_k * vk;
+            }
+            let sp = &self.params.hertz_stick;
+            let v0 = sp.max_impact_velocity_m_s * q.event.velocity.powf(sp.velocity_exponent);
+            let v_rel0 = (v0 + wdot_imp).max(0.2 * v0);
+            let k_h =
+                stick_stiffness_for_hardness(q.event.stick_hardness, sp.contact_stiffness_base);
+            let mu_h =
+                0.75 * (1.0 - sp.restitution_coeff * sp.restitution_coeff) / v_rel0.max(0.05);
+            let steps_left = (sp.max_contact_window_ms * 1e-3 * self.fs_int)
+                .round_ties_even()
+                .max(1.0) as usize;
+            self.active_stick = Some(HiHatStickState {
+                x_s: w_imp,
+                v_s: -v0,
+                k_h,
+                mu_h,
+                phi_stick,
+                touched: false,
+                steps_left,
+            });
+        }
+
+        // 2. CY5.5 Pedal Chick onset detection
+        if use_cy55_chick {
+            if g_n > 0.0028 {
+                self.cy55_chick_armed = true;
+            }
+            if self.cy55_chick_armed && dg_n < -0.14 && g_n <= 0.0018 {
+                self.cy55_chick_armed = false;
+                self.diag.chick_events_detected += 1;
+                let ev_idx = self.chick_event_counter;
+                self.chick_event_counter += 1;
+                let v_close = (-dg_n).clamp(0.25, 2.2);
+                let vel_scale = (v_close / 0.85).powf(0.85);
+                let mut rim_hit_times_s = Vec::with_capacity(nc);
+                for j in 0..nc {
+                    let u_j = 0.5
+                        * (event_uniform_signed(self.cfg.chick_seed, ev_idx * 32 + (j as u64), 1)
+                            + 1.0);
+                    let t_hit = ((j as f64) / ((nc.saturating_sub(1)).max(1) as f64)) * 0.0165
+                        + u_j * 0.0018;
+                    rim_hit_times_s.push(t_hit);
+                }
+                self.active_chicks.push(ActivePedalChick {
+                    elapsed_steps: 0,
+                    exciter_len_steps: (0.140 * self.fs_int).round_ties_even() as usize,
+                    relax_len_steps: (0.240 * self.fs_int).round_ties_even() as usize,
+                    vel_scale,
+                    char_amt: self.cfg.pedal_chick_character.clamp(0.0, 1.2),
+                    rim_hit_times_s,
+                });
+            }
+        }
+
+        let need_rim = (g_n < 0.0035) || (dg_n < -0.05) || !self.active_chicks.is_empty();
+        let has_stick = self.active_stick.is_some();
+
+        // Precompute q_t/v_t ONCE per step when needed (saves 5x redundant work over 6 rim points!)
+        if has_stick || need_rim {
+            for k in 0..mt {
+                let zi = self.zt_im[k];
+                self.qt_buf[k] = -zi * self.top_basis.inv_wd[k];
+                self.vt_buf[k] = self.zt_re[k] + self.top_basis.s_over_wd[k] * zi;
+            }
+        }
+        if need_rim {
+            for k in 0..mb {
+                let zi = self.zb_im[k];
+                self.qb_buf[k] = -zi * self.bot_basis.inv_wd[k];
+                self.vb_buf[k] = self.zb_re[k] + self.bot_basis.s_over_wd[k] * zi;
+            }
+        }
+
+        // 3. Stick contact (zero Vec clone!)
+        let mut f_stick = 0.0_f64;
+        let mut stick_separated = false;
+        if let Some(st) = &mut self.active_stick {
+            let w_st = dot_chunked_f64(&st.phi_stick, &self.qt_buf);
+            let wdot_st = dot_chunked_f64(&st.phi_stick, &self.vt_buf);
+            let alpha_s = w_st - st.x_s;
+            let alpha_s_dot = wdot_st - st.v_s;
+            if alpha_s > 0.0 {
+                let f_raw = st.k_h * alpha_s.powf(1.5) * (1.0 + st.mu_h * alpha_s_dot);
+                f_stick = f_raw.max(0.0);
+            }
+            if f_stick > 0.0 {
+                st.touched = true;
+                if f_stick > self.diag.peak_stick_force_n {
+                    self.diag.peak_stick_force_n = f_stick;
+                }
+                self.diag.total_stick_impulse_ns += f_stick * dt;
+            }
+            if f_stick < self.diag.min_stick_force_n {
+                self.diag.min_stick_force_n = f_stick;
+            }
+            st.v_s += (f_stick / self.params.hertz_stick.stick_mass_kg) * dt;
+            st.x_s += st.v_s * dt;
+            st.steps_left = st.steps_left.saturating_sub(1);
+            stick_separated = (st.touched
+                && (st.x_s - w_st) > self.params.hertz_stick.clearance_m
+                && st.v_s > wdot_st)
+                || st.steps_left == 0;
+        }
+
+        // 4. Multi-point rim contact (stack array, zero heap alloc!)
+        let mut f_rim_tot = [0.0_f64; 16];
+        let mut any_rim_force = false;
+        if need_rim {
+            let g_eff = g_n.max(0.0);
+            let mut trigger_legacy_chick = false;
+            if !use_cy55_chick {
+                if dg_n < -0.15 && g_n <= 0.0004 && !self.legacy_chick_triggered {
+                    trigger_legacy_chick = true;
+                    self.legacy_chick_triggered = true;
+                    self.diag.chick_events_detected += 1;
+                } else if g_n > 0.002 {
+                    self.legacy_chick_triggered = false;
+                }
+            }
+            for (j, f_rim_slot) in f_rim_tot.iter_mut().enumerate().take(nc) {
+                let wt = dot_chunked_f64(&self.phi_rim_t[j], &self.qt_buf);
+                let wdt = dot_chunked_f64(&self.phi_rim_t[j], &self.vt_buf);
+                let wb = dot_chunked_f64(&self.phi_rim_b[j], &self.qb_buf);
+                let wdb = dot_chunked_f64(&self.phi_rim_b[j], &self.vb_buf);
+                let mut delta = wb - (wt + g_eff + self.rim_tilt_offset[j]);
+                let delta_dot = wdb - (wdt + dg_n);
+                if trigger_legacy_chick {
+                    let chick_speed = dg_n.abs().min(2.5);
+                    let chick_delta =
+                        (0.00018 * chick_speed - self.rim_tilt_offset[j] * 0.4).max(0.0);
+                    if chick_delta > delta {
+                        delta = chick_delta;
+                    }
+                }
+                if delta > 0.0 {
+                    let f_raw = (self.params.rim_stiffness_k_hh
+                        * delta.powf(1.5)
+                        * (1.0 + self.params.rim_damping_coeff * delta_dot).max(0.0))
+                    .min(450.0);
+                    *f_rim_slot = f_raw;
+                    any_rim_force = true;
+                    if f_raw > 0.05 && !self.rim_in_contact[j] {
+                        self.diag.total_rim_impacts += 1;
+                    }
+                    self.rim_in_contact[j] = f_raw > 0.05;
+                    if f_raw > self.diag.peak_rim_force_n {
+                        self.diag.peak_rim_force_n = f_raw;
+                    }
+                    if f_raw < self.diag.min_rim_force_n {
+                        self.diag.min_rim_force_n = f_raw;
+                    }
+                    self.diag.total_rim_impulse_ns += f_raw * dt;
+                } else {
+                    self.rim_in_contact[j] = false;
+                }
+            }
+        }
+
+        let (chick_direct_sample, relax_factor) =
+            self.advance_active_chicks(&mut f_rim_tot, &mut any_rim_force);
+
+        // 5. Damping multiplier
+        let g_air_scale = self.params.air_cavity_gap_mm * 1e-3;
+        let g_closed_scale = self.params.closed_gap_scale_mm * 1e-3;
+        let mut extra_damp = 0.0_f64;
+        if g_n < g_air_scale {
+            let w_air = (1.0 - g_n.max(0.0) / g_air_scale).max(0.0);
+            extra_damp += self.params.air_cavity_damping_1_s * w_air * w_air;
+        }
+        if g_n < g_closed_scale {
+            let clamp_frac = 1.0 / (1.0 + ((g_n - 0.00005) / (0.25 * g_closed_scale)).exp());
+            extra_damp += self.params.closed_extra_damping_1_s * clamp_frac * relax_factor;
+        }
+        let mut damp_mult = if extra_damp > 0.0 {
+            (-extra_damp * dt).exp()
+        } else {
+            1.0
+        };
+        if choked {
+            damp_mult *= self.choke_decay_mult;
+        }
+
+        // 6. Open-Hi-Hat Givens diffusion
+        if use_open_shim && g_n > 0.005 && !choked && n.is_multiple_of(96) {
+            let zt_sq = dot_chunked_f64(&self.zt_re, &self.zt_re)
+                + dot_chunked_f64(&self.zt_im, &self.zt_im);
+            let zt_rms = zt_sq.sqrt();
+            if zt_rms > 1e-6 {
+                let off = ((n / 96) & 1) as usize;
+                let npairs = mt.saturating_sub(off) / 2;
+                let ang_scale = 0.035 * self.cfg.open_shimmer * (zt_rms / 0.05).min(1.0);
+                for p in 0..npairs {
+                    let ia = off + 2 * p;
+                    let ib = ia + 1;
+                    let th = ang_scale * self.rng_open.next_normal_f64();
+                    let (s, c) = th.sin_cos();
+                    let (zar, zai) = (self.zt_re[ia], self.zt_im[ia]);
+                    let (zbr, zbi) = (self.zt_re[ib], self.zt_im[ib]);
+                    self.zt_re[ia] = c * zar - s * zbr;
+                    self.zt_im[ia] = c * zai - s * zbi;
+                    self.zt_re[ib] = s * zar + c * zbr;
+                    self.zt_im[ib] = s * zai + c * zbi;
+                }
+            }
+        }
+
+        // 7. Fused Top & Bottom modal state update + readout (zero heap alloc!)
+        let has_t_force = f_stick > 0.0 || any_rim_force;
+        if has_t_force {
+            self.drive_t_buf.fill(0.0);
+            if f_stick > 0.0 {
+                if let Some(st) = &self.active_stick {
+                    for (dst, &phi) in self.drive_t_buf.iter_mut().zip(&st.phi_stick) {
+                        *dst -= phi * f_stick;
+                    }
+                }
+            }
+            if any_rim_force {
+                for (j, &fr) in f_rim_tot.iter().enumerate().take(nc) {
+                    if fr != 0.0 {
+                        for (dst, &phi) in self.drive_t_buf.iter_mut().zip(&self.phi_rim_t[j]) {
+                            *dst += fr * phi;
+                        }
+                    }
+                }
+            }
+        }
+        if stick_separated {
+            self.active_stick = None;
+        }
+
+        let mut y_t = 0.0_f64;
+        if has_t_force {
+            for k in 0..mt {
+                let zr = self.zt_re[k];
+                let zi = self.zt_im[k];
+                let ar = self.top_basis.a_re[k] * damp_mult;
+                let ai = self.top_basis.a_im[k] * damp_mult;
+                let fk = self.drive_t_buf[k];
+                let nr = ar * zr - ai * zi + self.top_basis.b_re[k] * fk;
+                let ni = ar * zi + ai * zr + self.top_basis.b_im[k] * fk;
+                self.zt_re[k] = nr;
+                self.zt_im[k] = ni;
+                y_t += self.top_basis.g_re[k] * nr - self.top_basis.g_im[k] * ni;
+            }
+        } else {
+            for k in 0..mt {
+                let zr = self.zt_re[k];
+                let zi = self.zt_im[k];
+                let ar = self.top_basis.a_re[k] * damp_mult;
+                let ai = self.top_basis.a_im[k] * damp_mult;
+                let nr = ar * zr - ai * zi;
+                let ni = ar * zi + ai * zr;
+                self.zt_re[k] = nr;
+                self.zt_im[k] = ni;
+                y_t += self.top_basis.g_re[k] * nr - self.top_basis.g_im[k] * ni;
+            }
+        }
+
+        let mut y_b = 0.0_f64;
+        if any_rim_force {
+            self.drive_b_buf.fill(0.0);
+            for (j, &fr) in f_rim_tot.iter().enumerate().take(nc) {
+                if fr != 0.0 {
+                    for (dst, &phi) in self.drive_b_buf.iter_mut().zip(&self.phi_rim_b[j]) {
+                        *dst -= fr * phi;
+                    }
+                }
+            }
+            for k in 0..mb {
+                let zr = self.zb_re[k];
+                let zi = self.zb_im[k];
+                let ar = self.bot_basis.a_re[k] * damp_mult;
+                let ai = self.bot_basis.a_im[k] * damp_mult;
+                let fk = self.drive_b_buf[k];
+                let nr = ar * zr - ai * zi + self.bot_basis.b_re[k] * fk;
+                let ni = ar * zi + ai * zr + self.bot_basis.b_im[k] * fk;
+                self.zb_re[k] = nr;
+                self.zb_im[k] = ni;
+                y_b += self.bot_basis.g_re[k] * nr - self.bot_basis.g_im[k] * ni;
+            }
+        } else {
+            for k in 0..mb {
+                let zr = self.zb_re[k];
+                let zi = self.zb_im[k];
+                let ar = self.bot_basis.a_re[k] * damp_mult;
+                let ai = self.bot_basis.a_im[k] * damp_mult;
+                let nr = ar * zr - ai * zi;
+                let ni = ar * zi + ai * zr;
+                self.zb_re[k] = nr;
+                self.zb_im[k] = ni;
+                y_b += self.bot_basis.g_re[k] * nr - self.bot_basis.g_im[k] * ni;
+            }
+        }
+
+        let mut y_tot = y_t + y_b;
+        if use_cy55_chick && !choked {
+            y_tot += chick_direct_sample;
+        }
+        if use_open_shim {
+            let os_raw =
+                self.sos_open.process(self.rng_open.next_normal_f64()) * self.sos_open_scale;
+            if g_n > 0.005 && !choked {
+                let mut hi_sq = 0.0_f64;
+                for k in 0..mt {
+                    if self.top_basis.hi_mask[k] {
+                        hi_sq += self.zt_re[k] * self.zt_re[k] + self.zt_im[k] * self.zt_im[k];
+                    }
+                }
+                let hi_rms = hi_sq.sqrt();
+                if hi_rms > 1e-6 {
+                    y_tot += 0.0030 * self.cfg.open_shimmer * (hi_rms / 0.03).min(1.2) * os_raw;
+                }
+            }
+        }
+
+        self.int_clock = n + 1;
+        y_tot
+    }
+
+    /// Safe Rust SIMD-friendly `F32` Dual-Shell Hi-Hat step (f32 modal bank + f64 Hertz contact).
+    fn step_internal_sample_f32(&mut self) -> f64 {
+        let n = self.int_clock;
+        let dt = self.dt;
+        let mt = self.top_basis.len();
+        let mb = self.bot_basis.len();
+        let nc = self.params.num_rim_points.min(16);
+        let choked = self.choke_step.is_some_and(|c| n >= c);
+        let use_cy55_chick = self.cfg.pedal_chick_character > 1e-6;
+        let use_open_shim = self.cfg.open_shimmer > 1e-6;
+
+        let t_now = (n as f64) * dt;
+        let g_n = self.eval_gap_m(t_now);
+        let dg_n = if n == 0 {
+            (self.eval_gap_m(dt) - g_n) / dt
+        } else {
+            (g_n - self.prev_gap_m) / dt
+        };
+        self.prev_gap_m = g_n;
+
+        // 1. Activate scheduled sticks
+        while let Some(front) = self.queued_sticks.first() {
+            if front.start_step > n {
+                break;
+            }
+            let q = self.queued_sticks.remove(0);
+            if q.start_step != n {
+                continue;
+            }
+            let phi_stick =
+                self.top_basis
+                    .spatial_si(&self.top_bank, q.event.radius_norm, q.event.angle_rad);
+            let mut w_imp = 0.0_f64;
+            let mut wdot_imp = 0.0_f64;
+            for (k, &phi_k) in phi_stick.iter().enumerate().take(mt) {
+                let zr = self.zt_re_f32[k] as f64;
+                let zi = self.zt_im_f32[k] as f64;
+                let qk = -zi * self.top_basis.inv_wd[k];
+                let vk = zr + self.top_basis.s_over_wd[k] * zi;
+                w_imp += phi_k * qk;
+                wdot_imp += phi_k * vk;
+            }
+            let sp = &self.params.hertz_stick;
+            let v0 = sp.max_impact_velocity_m_s * q.event.velocity.powf(sp.velocity_exponent);
+            let v_rel0 = (v0 + wdot_imp).max(0.2 * v0);
+            let k_h =
+                stick_stiffness_for_hardness(q.event.stick_hardness, sp.contact_stiffness_base);
+            let mu_h =
+                0.75 * (1.0 - sp.restitution_coeff * sp.restitution_coeff) / v_rel0.max(0.05);
+            let steps_left = (sp.max_contact_window_ms * 1e-3 * self.fs_int)
+                .round_ties_even()
+                .max(1.0) as usize;
+            self.active_stick = Some(HiHatStickState {
+                x_s: w_imp,
+                v_s: -v0,
+                k_h,
+                mu_h,
+                phi_stick,
+                touched: false,
+                steps_left,
+            });
+        }
+
+        // 2. CY5.5 Pedal Chick onset detection
+        if use_cy55_chick {
+            if g_n > 0.0028 {
+                self.cy55_chick_armed = true;
+            }
+            if self.cy55_chick_armed && dg_n < -0.14 && g_n <= 0.0018 {
+                self.cy55_chick_armed = false;
+                self.diag.chick_events_detected += 1;
+                let ev_idx = self.chick_event_counter;
+                self.chick_event_counter += 1;
+                let v_close = (-dg_n).clamp(0.25, 2.2);
+                let vel_scale = (v_close / 0.85).powf(0.85);
+                let mut rim_hit_times_s = Vec::with_capacity(nc);
+                for j in 0..nc {
+                    let u_j = 0.5
+                        * (event_uniform_signed(self.cfg.chick_seed, ev_idx * 32 + (j as u64), 1)
+                            + 1.0);
+                    let t_hit = ((j as f64) / ((nc.saturating_sub(1)).max(1) as f64)) * 0.0165
+                        + u_j * 0.0018;
+                    rim_hit_times_s.push(t_hit);
+                }
+                self.active_chicks.push(ActivePedalChick {
+                    elapsed_steps: 0,
+                    exciter_len_steps: (0.140 * self.fs_int).round_ties_even() as usize,
+                    relax_len_steps: (0.240 * self.fs_int).round_ties_even() as usize,
+                    vel_scale,
+                    char_amt: self.cfg.pedal_chick_character.clamp(0.0, 1.2),
+                    rim_hit_times_s,
+                });
+            }
+        }
+
+        let need_rim = (g_n < 0.0035) || (dg_n < -0.05) || !self.active_chicks.is_empty();
+        let has_stick = self.active_stick.is_some();
+
+        if has_stick || need_rim {
+            for k in 0..mt {
+                let zi = self.zt_im_f32[k];
+                self.qt_buf_f32[k] = -zi * self.inv_wd_t_f32[k];
+                self.vt_buf_f32[k] = self.zt_re_f32[k] + self.s_over_wd_t_f32[k] * zi;
+            }
+        }
+        if need_rim {
+            for k in 0..mb {
+                let zi = self.zb_im_f32[k];
+                self.qb_buf_f32[k] = -zi * self.inv_wd_b_f32[k];
+                self.vb_buf_f32[k] = self.zb_re_f32[k] + self.s_over_wd_b_f32[k] * zi;
+            }
+        }
+
+        // 3. Hertz stick contact in f64
+        let mut f_stick = 0.0_f64;
+        let mut stick_separated = false;
+        if let Some(st) = &mut self.active_stick {
+            let mut w_st = 0.0_f64;
+            let mut wdot_st = 0.0_f64;
+            for k in 0..mt {
+                let p = st.phi_stick[k];
+                w_st += p * (self.qt_buf_f32[k] as f64);
+                wdot_st += p * (self.vt_buf_f32[k] as f64);
+            }
+            let alpha_s = w_st - st.x_s;
+            let alpha_s_dot = wdot_st - st.v_s;
+            if alpha_s > 0.0 {
+                let f_raw = st.k_h * alpha_s.powf(1.5) * (1.0 + st.mu_h * alpha_s_dot);
+                f_stick = f_raw.max(0.0);
+            }
+            if f_stick > 0.0 {
+                st.touched = true;
+                if f_stick > self.diag.peak_stick_force_n {
+                    self.diag.peak_stick_force_n = f_stick;
+                }
+                self.diag.total_stick_impulse_ns += f_stick * dt;
+            }
+            if f_stick < self.diag.min_stick_force_n {
+                self.diag.min_stick_force_n = f_stick;
+            }
+            st.v_s += (f_stick / self.params.hertz_stick.stick_mass_kg) * dt;
+            st.x_s += st.v_s * dt;
+            st.steps_left = st.steps_left.saturating_sub(1);
+            stick_separated = (st.touched
+                && (st.x_s - w_st) > self.params.hertz_stick.clearance_m
+                && st.v_s > wdot_st)
+                || st.steps_left == 0;
+        }
+
+        // 4. Multi-point rim contact (f32 SIMD dot products -> f64 Hertz law!)
+        let mut f_rim_tot = [0.0_f64; 16];
+        let mut any_rim_force = false;
+        if need_rim {
+            let g_eff = g_n.max(0.0);
+            let mut trigger_legacy_chick = false;
+            if !use_cy55_chick {
+                if dg_n < -0.15 && g_n <= 0.0004 && !self.legacy_chick_triggered {
+                    trigger_legacy_chick = true;
+                    self.legacy_chick_triggered = true;
+                    self.diag.chick_events_detected += 1;
+                } else if g_n > 0.002 {
+                    self.legacy_chick_triggered = false;
+                }
+            }
+            for (j, f_rim_slot) in f_rim_tot.iter_mut().enumerate().take(nc) {
+                let wt = dot_chunked_f32(&self.phi_rim_t_f32[j], &self.qt_buf_f32) as f64;
+                let wdt = dot_chunked_f32(&self.phi_rim_t_f32[j], &self.vt_buf_f32) as f64;
+                let wb = dot_chunked_f32(&self.phi_rim_b_f32[j], &self.qb_buf_f32) as f64;
+                let wdb = dot_chunked_f32(&self.phi_rim_b_f32[j], &self.vb_buf_f32) as f64;
+                let mut delta = wb - (wt + g_eff + self.rim_tilt_offset[j]);
+                let delta_dot = wdb - (wdt + dg_n);
+                if trigger_legacy_chick {
+                    let chick_speed = dg_n.abs().min(2.5);
+                    let chick_delta =
+                        (0.00018 * chick_speed - self.rim_tilt_offset[j] * 0.4).max(0.0);
+                    if chick_delta > delta {
+                        delta = chick_delta;
+                    }
+                }
+                if delta > 0.0 {
+                    let f_raw = (self.params.rim_stiffness_k_hh
+                        * delta.powf(1.5)
+                        * (1.0 + self.params.rim_damping_coeff * delta_dot).max(0.0))
+                    .min(450.0);
+                    *f_rim_slot = f_raw;
+                    any_rim_force = true;
+                    if f_raw > 0.05 && !self.rim_in_contact[j] {
+                        self.diag.total_rim_impacts += 1;
+                    }
+                    self.rim_in_contact[j] = f_raw > 0.05;
+                    if f_raw > self.diag.peak_rim_force_n {
+                        self.diag.peak_rim_force_n = f_raw;
+                    }
+                    if f_raw < self.diag.min_rim_force_n {
+                        self.diag.min_rim_force_n = f_raw;
+                    }
+                    self.diag.total_rim_impulse_ns += f_raw * dt;
+                } else {
+                    self.rim_in_contact[j] = false;
+                }
+            }
+        }
+
+        let (chick_direct_sample, relax_factor) =
+            self.advance_active_chicks(&mut f_rim_tot, &mut any_rim_force);
+
+        // 5. Damping multiplier
+        let g_air_scale = self.params.air_cavity_gap_mm * 1e-3;
+        let g_closed_scale = self.params.closed_gap_scale_mm * 1e-3;
+        let mut extra_damp = 0.0_f64;
+        if g_n < g_air_scale {
+            let w_air = (1.0 - g_n.max(0.0) / g_air_scale).max(0.0);
+            extra_damp += self.params.air_cavity_damping_1_s * w_air * w_air;
+        }
+        if g_n < g_closed_scale {
+            let clamp_frac = 1.0 / (1.0 + ((g_n - 0.00005) / (0.25 * g_closed_scale)).exp());
+            extra_damp += self.params.closed_extra_damping_1_s * clamp_frac * relax_factor;
+        }
+        let mut damp_mult = if extra_damp > 0.0 {
+            (-extra_damp * dt).exp()
+        } else {
+            1.0
+        };
+        if choked {
+            damp_mult *= self.choke_decay_mult;
+        }
+        let damp_f32 = damp_mult as f32;
+
+        // 6. Open-Hi-Hat Givens diffusion
+        if use_open_shim && g_n > 0.005 && !choked && n.is_multiple_of(96) {
+            let zt_sq = dot_chunked_f32(&self.zt_re_f32, &self.zt_re_f32)
+                + dot_chunked_f32(&self.zt_im_f32, &self.zt_im_f32);
+            let zt_rms = (zt_sq as f64).sqrt();
+            if zt_rms > 1e-6 {
+                let off = ((n / 96) & 1) as usize;
+                let npairs = mt.saturating_sub(off) / 2;
+                let ang_scale = 0.035 * self.cfg.open_shimmer * (zt_rms / 0.05).min(1.0);
+                for p in 0..npairs {
+                    let ia = off + 2 * p;
+                    let ib = ia + 1;
+                    let th = ang_scale * self.rng_open.next_normal_f64();
+                    let (s, c) = (th.sin() as f32, th.cos() as f32);
+                    let (zar, zai) = (self.zt_re_f32[ia], self.zt_im_f32[ia]);
+                    let (zbr, zbi) = (self.zt_re_f32[ib], self.zt_im_f32[ib]);
+                    self.zt_re_f32[ia] = c * zar - s * zbr;
+                    self.zt_im_f32[ia] = c * zai - s * zbi;
+                    self.zt_re_f32[ib] = s * zar + c * zbr;
+                    self.zt_im_f32[ib] = s * zai + c * zbi;
+                }
+            }
+        }
+
+        // 7. Fused SIMD f32 modal state update + readout
+        let has_t_force = f_stick > 0.0 || any_rim_force;
+        if has_t_force {
+            self.drive_t_f32.fill(0.0);
+            if f_stick > 0.0 {
+                if let Some(st) = &self.active_stick {
+                    let fs = f_stick as f32;
+                    for (dst, &phi) in self.drive_t_f32.iter_mut().zip(&st.phi_stick) {
+                        *dst -= (phi as f32) * fs;
+                    }
+                }
+            }
+            if any_rim_force {
+                for (j, &fr) in f_rim_tot.iter().enumerate().take(nc) {
+                    if fr != 0.0 {
+                        let fr32 = fr as f32;
+                        for (dst, &phi) in self.drive_t_f32.iter_mut().zip(&self.phi_rim_t_f32[j]) {
+                            *dst += fr32 * phi;
+                        }
+                    }
+                }
+            }
+        }
+        if stick_separated {
+            self.active_stick = None;
+        }
+
+        let y_t = modal_step_readout_f32(
+            &mut self.zt_re_f32,
+            &mut self.zt_im_f32,
+            &self.a_t_re_f32,
+            &self.a_t_im_f32,
+            &self.b_t_re_f32,
+            &self.b_t_im_f32,
+            &self.g_t_re_f32,
+            &self.g_t_im_f32,
+            damp_f32,
+            if has_t_force {
+                Some(&self.drive_t_f32)
+            } else {
+                None
+            },
+        ) as f64;
+
+        if any_rim_force {
+            self.drive_b_f32.fill(0.0);
+            for (j, &fr) in f_rim_tot.iter().enumerate().take(nc) {
+                if fr != 0.0 {
+                    let fr32 = fr as f32;
+                    for (dst, &phi) in self.drive_b_f32.iter_mut().zip(&self.phi_rim_b_f32[j]) {
+                        *dst -= fr32 * phi;
+                    }
+                }
+            }
+        }
+        let y_b = modal_step_readout_f32(
+            &mut self.zb_re_f32,
+            &mut self.zb_im_f32,
+            &self.a_b_re_f32,
+            &self.a_b_im_f32,
+            &self.b_b_re_f32,
+            &self.b_b_im_f32,
+            &self.g_b_re_f32,
+            &self.g_b_im_f32,
+            damp_f32,
+            if any_rim_force {
+                Some(&self.drive_b_f32)
+            } else {
+                None
+            },
+        ) as f64;
+
+        let mut y_tot = y_t + y_b;
+        if use_cy55_chick && !choked {
+            y_tot += chick_direct_sample;
+        }
+        if use_open_shim {
+            let os_raw =
+                self.sos_open.process(self.rng_open.next_normal_f64()) * self.sos_open_scale;
+            if g_n > 0.005 && !choked {
+                let mut hi_sq = 0.0_f32;
+                for k in 0..mt {
+                    if self.top_basis.hi_mask[k] {
+                        hi_sq += self.zt_re_f32[k] * self.zt_re_f32[k]
+                            + self.zt_im_f32[k] * self.zt_im_f32[k];
+                    }
+                }
+                let hi_rms = (hi_sq as f64).sqrt();
                 if hi_rms > 1e-6 {
                     y_tot += 0.0030 * self.cfg.open_shimmer * (hi_rms / 0.03).min(1.2) * os_raw;
                 }

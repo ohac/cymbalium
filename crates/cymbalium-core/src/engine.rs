@@ -21,7 +21,8 @@ use crate::exciters::{
 };
 use crate::external::{preprocess_external_samples, ExternalChannelConfig};
 use crate::hertz::{ActiveHertzContact, HertzStickParams, StrikeContactDiagnostic};
-use crate::json::parse_json;
+use crate::json::{parse_json, JsonValue};
+use crate::kernels::{modal_multi_drive_block_f32, modal_multi_drive_block_f64, ComputeBackend};
 use crate::mode_bank::ModeBank;
 use crate::nonlinear_sav::{NonlinearCouplingBank, SavDiagnostics, SavNonlinearState};
 use crate::resonator::{EngineConfig, LinearModalEngine};
@@ -118,9 +119,9 @@ impl StrikeModel {
 /// Explicitly reject unrecognized or unimplemented future feature names (never silently ignored).
 pub fn reject_unsupported_feature(name: &str) -> Result<()> {
     match name.to_ascii_lowercase().as_str() {
-        "wasm-simd" | "functone-abi" | "clap" | "vst3" | "gui" => {
+        "functone-abi" | "functone-plugin" | "clap" | "vst3" | "gui" => {
             Err(CymbaliumError::UnsupportedFeature(format!(
-                "feature '{name}' is deferred to CY6d / CY7 and is not implemented in CY6c"
+                "feature '{name}' is deferred to CY7 and is not implemented in CY6d"
             )))
         }
         other => Err(CymbaliumError::InvalidParameter(format!(
@@ -159,93 +160,156 @@ impl CymbalPreset {
 
         if let Some(rel_manifest) = root.opt_str("mode_manifest")? {
             let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-            let mut active_bank = ModeBank::load_manifest_file(&base_dir.join(rel_manifest))?;
-
-            if let Some(g) = root.opt_f64("output_gain")? {
-                if g <= 0.0 {
-                    return Err(CymbaliumError::InvalidParameter(format!(
-                        "preset output_gain must be > 0, got {g}"
-                    )));
-                }
-                active_bank.manifest.normalization.output_gain = g;
-            }
-            if let Some(tc) = root.opt_f64("default_contact_time_ms")? {
-                if tc <= 0.0 {
-                    return Err(CymbaliumError::InvalidParameter(format!(
-                        "preset default_contact_time_ms must be > 0, got {tc}"
-                    )));
-                }
-                active_bank.manifest.normalization.default_contact_time_ms = tc;
-            }
-
+            let active_bank = ModeBank::load_manifest_file(&base_dir.join(rel_manifest))?;
             let base_bank = if let Some(rel_base) = root.opt_str("base_mode_manifest")? {
-                let mut bb = ModeBank::load_manifest_file(&base_dir.join(rel_base))?;
-                bb.manifest.normalization.output_gain =
-                    active_bank.manifest.normalization.output_gain;
-                bb.manifest.normalization.default_contact_time_ms =
-                    active_bank.manifest.normalization.default_contact_time_ms;
-                Some(bb)
+                Some(ModeBank::load_manifest_file(&base_dir.join(rel_base))?)
             } else {
                 None
             };
-
             let nonlinear_bank = if let Some(rel_nl) = root.opt_str("nonlinear_manifest")? {
-                let nl = NonlinearCouplingBank::load_manifest_file(&base_dir.join(rel_nl))?;
-                nl.validate_against_mode_bank(&active_bank)?;
-                Some(nl)
+                Some(NonlinearCouplingBank::load_manifest_file(
+                    &base_dir.join(rel_nl),
+                )?)
             } else {
                 None
             };
-
-            let hertz_stick = if let Some(hobj) = root.get("hertz_stick") {
-                HertzStickParams::from_json(hobj)?
-            } else {
-                HertzStickParams::default()
-            };
-
-            let default_adapt_zones = root.opt_bool("default_adapt_zones")?.unwrap_or(false);
-            let preset_id = root
-                .opt_str("preset_id")?
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| active_bank.manifest.instrument_id.clone());
-            let display_name = root
-                .opt_str("display_name")?
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| active_bank.manifest.display_name.clone());
-            let family = root
-                .opt_str("family")?
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| active_bank.manifest.family.clone());
-            let description = root
-                .opt_str("description")?
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| active_bank.manifest.description.clone());
-
-            return Ok(Self {
-                preset_id,
-                display_name,
-                family,
-                description,
-                active_bank,
-                base_bank,
-                nonlinear_bank,
-                hertz_stick,
-                default_adapt_zones,
-            });
+            return Self::assemble(Some(&root), active_bank, base_bank, nonlinear_bank);
         }
 
         let active_bank = ModeBank::load_manifest_file(path)?;
+        Self::assemble(None, active_bank, None, None)
+    }
+
+    /// Construct a preset purely from in-memory data (ZERO filesystem I/O; WASM / plugin ready).
+    ///
+    /// - `preset_json`: optional Preset JSON text (`presets/*.json`); its `*_manifest` path fields
+    ///   are ignored because the banks are supplied directly.
+    /// - `active`: `(CMYM manifest JSON, CMYM binary bytes)` of the active (hammered) bank.
+    /// - `base`: optional unhammered base bank used by `QualityTier::MinimalHertz`.
+    /// - `nonlinear`: optional `(CMYN manifest JSON, CMYN binary bytes)` for `QualityTier::Full`.
+    pub fn from_memory(
+        preset_json: Option<&str>,
+        active: (&str, &[u8]),
+        base: Option<(&str, &[u8])>,
+        nonlinear: Option<(&str, &[u8])>,
+    ) -> Result<Self> {
+        let root = match preset_json {
+            Some(t) => Some(parse_json(t)?),
+            None => None,
+        };
+        if let Some(r) = &root {
+            if r.get("top_mode_manifest").is_some() {
+                return Err(CymbaliumError::InvalidParameter(
+                    "preset is a Dual-Shell Hi-Hat preset; use HiHatPreset::from_memory".into(),
+                ));
+            }
+        }
+        let active_bank = ModeBank::from_manifest_json_and_bytes(active.0, active.1)?;
+        let base_bank = match base {
+            Some((j, b)) => Some(ModeBank::from_manifest_json_and_bytes(j, b)?),
+            None => None,
+        };
+        let nonlinear_bank = match nonlinear {
+            Some((j, b)) => Some(NonlinearCouplingBank::from_manifest_json_and_bytes(j, b)?),
+            None => None,
+        };
+        Self::assemble(root.as_ref(), active_bank, base_bank, nonlinear_bank)
+    }
+
+    /// Shared preset assembly (identical semantics for file-based and in-memory loading).
+    fn assemble(
+        root: Option<&JsonValue>,
+        mut active_bank: ModeBank,
+        base_bank: Option<ModeBank>,
+        nonlinear_bank: Option<NonlinearCouplingBank>,
+    ) -> Result<Self> {
+        let Some(root) = root else {
+            return Ok(Self {
+                preset_id: active_bank.manifest.instrument_id.clone(),
+                display_name: active_bank.manifest.display_name.clone(),
+                family: active_bank.manifest.family.clone(),
+                description: active_bank.manifest.description.clone(),
+                active_bank,
+                base_bank: None,
+                nonlinear_bank: None,
+                hertz_stick: HertzStickParams::default(),
+                default_adapt_zones: false,
+            });
+        };
+
+        if let Some(g) = root.opt_f64("output_gain")? {
+            if g <= 0.0 {
+                return Err(CymbaliumError::InvalidParameter(format!(
+                    "preset output_gain must be > 0, got {g}"
+                )));
+            }
+            active_bank.manifest.normalization.output_gain = g;
+        }
+        if let Some(tc) = root.opt_f64("default_contact_time_ms")? {
+            if tc <= 0.0 {
+                return Err(CymbaliumError::InvalidParameter(format!(
+                    "preset default_contact_time_ms must be > 0, got {tc}"
+                )));
+            }
+            active_bank.manifest.normalization.default_contact_time_ms = tc;
+        }
+
+        let base_bank = base_bank.map(|mut bb| {
+            bb.manifest.normalization.output_gain = active_bank.manifest.normalization.output_gain;
+            bb.manifest.normalization.default_contact_time_ms =
+                active_bank.manifest.normalization.default_contact_time_ms;
+            bb
+        });
+
+        if let Some(nl) = &nonlinear_bank {
+            nl.validate_against_mode_bank(&active_bank)?;
+        }
+
+        let hertz_stick = if let Some(hobj) = root.get("hertz_stick") {
+            HertzStickParams::from_json(hobj)?
+        } else {
+            HertzStickParams::default()
+        };
+
+        let default_adapt_zones = root.opt_bool("default_adapt_zones")?.unwrap_or(false);
+        let preset_id = root
+            .opt_str("preset_id")?
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| active_bank.manifest.instrument_id.clone());
+        let display_name = root
+            .opt_str("display_name")?
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| active_bank.manifest.display_name.clone());
+        let family = root
+            .opt_str("family")?
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| active_bank.manifest.family.clone());
+        let description = root
+            .opt_str("description")?
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| active_bank.manifest.description.clone());
+
         Ok(Self {
-            preset_id: active_bank.manifest.instrument_id.clone(),
-            display_name: active_bank.manifest.display_name.clone(),
-            family: active_bank.manifest.family.clone(),
-            description: active_bank.manifest.description.clone(),
+            preset_id,
+            display_name,
+            family,
+            description,
             active_bank,
-            base_bank: None,
-            nonlinear_bank: None,
-            hertz_stick: HertzStickParams::default(),
-            default_adapt_zones: false,
+            base_bank,
+            nonlinear_bank,
+            hertz_stick,
+            default_adapt_zones,
         })
+    }
+
+    /// Total in-memory footprint of all mode / coupling banks held by this preset [bytes].
+    pub fn mode_banks_memory_bytes(&self) -> usize {
+        self.active_bank.memory_bytes()
+            + self.base_bank.as_ref().map_or(0, ModeBank::memory_bytes)
+            + self
+                .nonlinear_bank
+                .as_ref()
+                .map_or(0, NonlinearCouplingBank::memory_bytes)
     }
 
     pub fn from_bank(bank: ModeBank, hertz_stick: HertzStickParams) -> Self {
@@ -290,6 +354,12 @@ pub struct CymbalEngineConfig {
     pub sav_relaxation_override: Option<f64>,
     /// Optional undamped SAV mode for exact conservative energy tests.
     pub sav_disable_damping: bool,
+    /// Explicit arithmetic backend (independent of Preset and Quality). Defaults to
+    /// `ComputeBackend::F64Reference` so CY6a/CY6b/CY6c outputs stay bit-exact.
+    pub backend: ComputeBackend,
+    /// Keep a choke-capable core even for `Light` + unidirectional (disables the CY6a
+    /// `LegacyLinear` fast path) so `trigger_choke_at_offset` works at runtime.
+    pub enable_runtime_choke: bool,
 }
 
 impl CymbalEngineConfig {
@@ -310,6 +380,8 @@ impl CymbalEngineConfig {
             choke_time_s: None,
             sav_relaxation_override: None,
             sav_disable_damping: false,
+            backend: ComputeBackend::F64Reference,
+            enable_runtime_choke: false,
         }
     }
 
@@ -341,6 +413,8 @@ struct ScheduledStrike {
     audio_drive: Vec<f64>,
     phi_si: Vec<f64>,
     drive_norm_sq: f64,
+    /// SAV-coupled subset of `phi_si` (precomputed at schedule time; Full SAV only).
+    phi_si_coupled: Vec<f64>,
 }
 
 /// Scheduled external audio excitation channel on engine sample timeline.
@@ -395,6 +469,99 @@ struct DeterministicHertzState {
     queued: Vec<ScheduledStrike>,
     active_contact: Option<ActiveHertzContact>,
     diagnostics: Vec<StrikeContactDiagnostic>,
+
+    // CY6d optimized backends
+    backend: ComputeBackend,
+    scratch32: ModalScratchF32,
+}
+
+/// Preallocated `f32` SoA caches / scratch for the `F32` backend (empty for `f64` backends).
+#[derive(Debug, Clone, Default)]
+struct ModalScratchF32 {
+    a_re: Vec<f32>,
+    a_im: Vec<f32>,
+    b_re: Vec<f32>,
+    b_im: Vec<f32>,
+    gam_re: Vec<f32>,
+    gam_im: Vec<f32>,
+    z_re: Vec<f32>,
+    z_im: Vec<f32>,
+    drives: Vec<Vec<f32>>,
+    series: Vec<f32>,
+    out: Vec<f32>,
+}
+
+impl ModalScratchF32 {
+    fn new(backend: ComputeBackend, m: usize, gam_re: &[f64], gam_im: &[f64], tile: usize) -> Self {
+        if backend != ComputeBackend::F32 {
+            return Self::default();
+        }
+        Self {
+            a_re: vec![0.0; m],
+            a_im: vec![0.0; m],
+            b_re: vec![0.0; m],
+            b_im: vec![0.0; m],
+            gam_re: gam_re.iter().map(|&x| x as f32).collect(),
+            gam_im: gam_im.iter().map(|&x| x as f32).collect(),
+            z_re: vec![0.0; m],
+            z_im: vec![0.0; m],
+            drives: Vec::new(),
+            series: vec![0.0; 4 * tile],
+            out: vec![0.0; tile],
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        (self.a_re.len() * 8
+            + self.drives.iter().map(Vec::len).sum::<usize>()
+            + self.series.len()
+            + self.out.len())
+            * 4
+    }
+
+    /// Load `f64` state into `f32` scratch (flush near-zero values only when `flush`).
+    fn load_state(&mut self, z_re: &[f64], z_im: &[f64], flush: bool) {
+        for (d, &x) in self.z_re.iter_mut().zip(z_re) {
+            let v = x as f32;
+            *d = if flush && v.abs() < crate::kernels::F32_SUBNORMAL_FLUSH {
+                0.0
+            } else {
+                v
+            };
+        }
+        for (d, &x) in self.z_im.iter_mut().zip(z_im) {
+            let v = x as f32;
+            *d = if flush && v.abs() < crate::kernels::F32_SUBNORMAL_FLUSH {
+                0.0
+            } else {
+                v
+            };
+        }
+    }
+
+    fn store_state(&self, z_re: &mut [f64], z_im: &mut [f64]) {
+        for (d, &x) in z_re.iter_mut().zip(&self.z_re) {
+            *d = x as f64;
+        }
+        for (d, &x) in z_im.iter_mut().zip(&self.z_im) {
+            *d = x as f64;
+        }
+    }
+
+    fn load_poles(&mut self, a_re: &[f64], a_im: &[f64], b_re: &[f64], b_im: &[f64]) {
+        for (d, &x) in self.a_re.iter_mut().zip(a_re) {
+            *d = x as f32;
+        }
+        for (d, &x) in self.a_im.iter_mut().zip(a_im) {
+            *d = x as f32;
+        }
+        for (d, &x) in self.b_re.iter_mut().zip(b_re) {
+            *d = x as f32;
+        }
+        for (d, &x) in self.b_im.iter_mut().zip(b_im) {
+            *d = x as f32;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +618,14 @@ struct UnifiedEngineState {
     brush_direct_rms_sq: f64,
     modal_rms_sq: f64,
     external_channels: Vec<ScheduledExternalChannel>,
+
+    // CY6d optimized backends (preallocated span scratch; zero allocations while rendering)
+    backend: ComputeBackend,
+    span_stride: usize,
+    span_series: Vec<f64>,
+    span_shim: Vec<f64>,
+    span_out: Vec<f64>,
+    scratch32: ModalScratchF32,
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +677,10 @@ struct FullSavEngineState {
     active_contact: Option<(ActiveHertzContact, Vec<f64>, Vec<f64>)>, // (contact, phi_si_coupled, lin_audio_drive)
     external_channels: Vec<ScheduledExternalChannel>,
     diagnostics: Vec<StrikeContactDiagnostic>,
+
+    // Preallocated per-block buffers (zero heap allocations while rendering)
+    f_nl_buf: Vec<f64>,
+    hertz_lin_buf: Vec<f64>,
 }
 
 /// Unified stateful Cymbalium DSP engine (CY6c).
@@ -516,6 +695,7 @@ pub struct CymbalEngine {
     stochastic_cfg: StochasticConfig,
     sizzle_cfg: SizzleConfig,
     event_counter: usize,
+    backend: ComputeBackend,
     core: EngineCore,
 }
 
@@ -620,6 +800,7 @@ impl CymbalEngine {
                 stochastic_cfg: config.stochastic,
                 sizzle_cfg: config.sizzle,
                 event_counter: 0,
+                backend: config.backend,
                 core: EngineCore::FullSav(Box::new(core)),
             });
         }
@@ -634,12 +815,14 @@ impl CymbalEngine {
         if strike_model == StrikeModel::Unidirectional
             && !has_addons
             && config.choke_time_s.is_none()
+            && !config.enable_runtime_choke
         {
             let lin_cfg = EngineConfig {
                 sample_rate: config.sample_rate,
                 output_gain_override: Some(output_gain),
                 contact_time_ms_override: Some(contact_time_ms_base),
                 adapt_zones: config.adapt_zones,
+                backend: config.backend,
             };
             let lin = LinearModalEngine::new(bank, lin_cfg)?;
             return Ok(Self {
@@ -652,6 +835,7 @@ impl CymbalEngine {
                 stochastic_cfg: config.stochastic,
                 sizzle_cfg: config.sizzle,
                 event_counter: 0,
+                backend: config.backend,
                 core: EngineCore::LegacyLinear(Box::new(lin)),
             });
         }
@@ -750,6 +934,11 @@ impl CymbalEngine {
 
         // --- Path 3: CY6b Bit-Exact Deterministic Hertz Fast Path ---
         let core = if !has_addons && strike_model == StrikeModel::BidirectionalHertz {
+            let mut scratch32 =
+                ModalScratchF32::new(config.backend, m_act, &gam_si_re, &gam_si_im, 64);
+            if config.backend == ComputeBackend::F32 {
+                scratch32.load_poles(&a0_re, &a0_im, &a0_re, &a0_im);
+            }
             EngineCore::DeterministicHertz(Box::new(DeterministicHertzState {
                 bank,
                 sample_rate: config.sample_rate,
@@ -776,6 +965,8 @@ impl CymbalEngine {
                 queued: Vec::new(),
                 active_contact: None,
                 diagnostics: Vec::new(),
+                backend: config.backend,
+                scratch32,
             }))
         } else {
             // --- Path 4: Full Unified CY6c Engine (Stochastic, Sizzle, Mallet, Brush, External) ---
@@ -811,6 +1002,16 @@ impl CymbalEngine {
                 None
             };
 
+            let stride = config.stochastic.control_block_samples;
+            let mut scratch32 =
+                ModalScratchF32::new(config.backend, m_act, &gam_re, &gam_im, stride);
+            if config.backend == ComputeBackend::F32 {
+                scratch32.drives = stoch
+                    .point_drives()
+                    .iter()
+                    .map(|d| d.iter().map(|&x| x as f32).collect())
+                    .collect();
+            }
             EngineCore::Unified(Box::new(UnifiedEngineState {
                 bank,
                 sample_rate: config.sample_rate,
@@ -843,7 +1044,7 @@ impl CymbalEngine {
                 z_track_clock: 0,
                 sample_clock: 0,
                 queued: Vec::new(),
-                active_pulses: Vec::new(),
+                active_pulses: Vec::with_capacity(64),
                 active_contact: None,
                 diagnostics: Vec::new(),
                 stoch,
@@ -855,6 +1056,12 @@ impl CymbalEngine {
                 brush_direct_rms_sq: 0.0,
                 modal_rms_sq: 0.0,
                 external_channels: Vec::new(),
+                backend: config.backend,
+                span_stride: stride,
+                span_series: vec![0.0; 4 * stride],
+                span_shim: vec![0.0; stride],
+                span_out: vec![0.0; stride],
+                scratch32,
             }))
         };
 
@@ -868,6 +1075,7 @@ impl CymbalEngine {
             stochastic_cfg: config.stochastic,
             sizzle_cfg: config.sizzle,
             event_counter: 0,
+            backend: config.backend,
             core,
         })
     }
@@ -986,11 +1194,130 @@ impl CymbalEngine {
         }
     }
 
+    /// Explicit arithmetic backend of this instance.
+    pub fn backend(&self) -> ComputeBackend {
+        self.backend
+    }
+
+    /// Current audio-rate sample clock (samples rendered since construction / last reset).
+    pub fn sample_clock(&self) -> u64 {
+        match &self.core {
+            EngineCore::LegacyLinear(e) => e.sample_clock(),
+            EngineCore::DeterministicHertz(s) => s.sample_clock,
+            EngineCore::Unified(s) => s.sample_clock,
+            EngineCore::FullSav(s) => s.sample_clock,
+        }
+    }
+
+    /// Causal processing latency [audio samples]: `12` for oversampled Full SAV (the linear
+    /// remainder is delayed by 12 samples; the SAV decimator group delay is 11.5 samples), else `0`.
+    pub fn latency_samples(&self) -> usize {
+        match &self.core {
+            EngineCore::LegacyLinear(e) => e.latency_samples(),
+            EngineCore::FullSav(s) => s.lin_delay_ring.len(),
+            _ => 0,
+        }
+    }
+
+    /// Estimated natural decay tail (maximum modal `T60`) [s]. Excludes stochastic / sizzle
+    /// direct components, which are gated by modal energy and therefore end earlier.
+    pub fn estimated_tail_s(&self) -> f64 {
+        self.bank().max_t60_s() + (self.latency_samples() as f64) / (self.sample_rate() as f64)
+    }
+
+    /// Approximate runtime DSP state footprint excluding the shared mode banks [bytes].
+    pub fn dsp_state_bytes(&self) -> usize {
+        match &self.core {
+            EngineCore::LegacyLinear(e) => e.dsp_state_bytes(),
+            EngineCore::DeterministicHertz(s) => {
+                s.active_indices.len() * (8 + 17 * 8) + s.scratch32.bytes()
+            }
+            EngineCore::Unified(s) => {
+                s.active_indices.len() * (8 + 21 * 8)
+                    + s.stoch.dsp_state_bytes()
+                    + (s.span_series.len() + s.span_shim.len() + s.span_out.len()) * 8
+                    + s.scratch32.bytes()
+                    + s.brush_runtime
+                        .as_ref()
+                        .map_or(0, |_| s.active_indices.len() * 16)
+                    + s.sizzle.as_ref().map_or(0, |_| s.active_indices.len() * 24)
+            }
+            EngineCore::FullSav(s) => {
+                s.sav.dsp_state_bytes()
+                    + s.all_active_indices.len() * (8 + 8 * 8)
+                    + s.lin_orig_indices.len() * (8 + 8 * 8)
+                    + (s.lin_delay_ring.len() + s.f_nl_buf.len() + s.hertz_lin_buf.capacity()) * 8
+            }
+        }
+    }
+
+    /// Schedule a strike `sample_offset` audio samples after the current sample clock
+    /// (host-block-relative event timing for plugin adapters).
+    pub fn schedule_strike_at_offset(
+        &mut self,
+        sample_offset: usize,
+        event: &StrikeEvent,
+    ) -> Result<()> {
+        let mut ev = event.clone();
+        ev.time_s =
+            ((self.sample_clock() + (sample_offset as u64)) as f64) / (self.sample_rate() as f64);
+        self.schedule_strike(&ev)
+    }
+
+    /// Trigger a choke `sample_offset` audio samples after the current sample clock.
+    ///
+    /// The CY6a `LegacyLinear` fast path (Light + unidirectional, no add-ons) has no choke
+    /// stage; construct with `CymbalEngineConfig::enable_runtime_choke = true` to use it.
+    pub fn trigger_choke_at_offset(&mut self, sample_offset: usize) -> Result<()> {
+        let at = self.sample_clock() + (sample_offset as u64);
+        match &mut self.core {
+            EngineCore::LegacyLinear(_) => Err(CymbaliumError::UnsupportedFeature(
+                "runtime choke on the Light/unidirectional fast path requires \
+                 CymbalEngineConfig::enable_runtime_choke = true"
+                    .into(),
+            )),
+            EngineCore::DeterministicHertz(s) => {
+                s.choke_sample = Some(at);
+                Ok(())
+            }
+            EngineCore::Unified(s) => {
+                s.choke_sample = Some(at);
+                Ok(())
+            }
+            EngineCore::FullSav(s) => {
+                s.choke_sample = Some(at);
+                Ok(())
+            }
+        }
+    }
+
+    /// Render the next `out.len()` samples into an `f32` host buffer (no heap allocation;
+    /// internal processing uses the configured backend, conversion happens at the output).
+    pub fn render_block_f32(&mut self, out: &mut [f32]) {
+        let mut tmp = [0.0_f64; 64];
+        let mut pos = 0;
+        while pos < out.len() {
+            let chunk = (out.len() - pos).min(64);
+            self.render_block(&mut tmp[..chunk]);
+            for (d, &x) in out[pos..pos + chunk].iter_mut().zip(&tmp[..chunk]) {
+                *d = x as f32;
+            }
+            pos += chunk;
+        }
+    }
+
     /// Upgrade a fast-path core (`LegacyLinear` / `DeterministicHertz`) into `Unified` on demand
     /// when Brush gestures or External Audio channels are added dynamically to an instance!
     fn promote_to_unified(&mut self) -> Result<()> {
         if matches!(self.core, EngineCore::Unified(_) | EngineCore::FullSav(_)) {
             return Ok(());
+        }
+        if self.sample_clock() > 0 {
+            return Err(CymbaliumError::UnsupportedFeature(
+                "brush / external excitation must be scheduled before rendering starts on a fast-path core; \
+                 enable it in CymbalEngineConfig (brush / enable_runtime_choke / stochastic) up front"
+                    .into(),
+            ));
         }
         let bank = self.bank().clone();
         let sr = self.sample_rate();
@@ -1076,6 +1403,7 @@ impl CymbalEngine {
         }
 
         let m_act = active_indices.len();
+        let backend = self.backend;
         let stoch = StochasticRuntime::new(
             self.stochastic_cfg.clone(),
             &bank,
@@ -1098,6 +1426,15 @@ impl CymbalEngine {
             None
         };
 
+        let stride = self.stochastic_cfg.control_block_samples;
+        let mut scratch32 = ModalScratchF32::new(backend, m_act, &gam_re, &gam_im, stride);
+        if backend == ComputeBackend::F32 {
+            scratch32.drives = stoch
+                .point_drives()
+                .iter()
+                .map(|d| d.iter().map(|&x| x as f32).collect())
+                .collect();
+        }
         self.core = EngineCore::Unified(Box::new(UnifiedEngineState {
             bank,
             sample_rate: sr,
@@ -1130,7 +1467,7 @@ impl CymbalEngine {
             z_track_clock: 0,
             sample_clock: 0,
             queued: Vec::new(),
-            active_pulses: Vec::new(),
+            active_pulses: Vec::with_capacity(64),
             active_contact: None,
             diagnostics: Vec::new(),
             stoch,
@@ -1142,6 +1479,12 @@ impl CymbalEngine {
             brush_direct_rms_sq: 0.0,
             modal_rms_sq: 0.0,
             external_channels: Vec::new(),
+            backend,
+            span_stride: stride,
+            span_series: vec![0.0; 4 * stride],
+            span_shim: vec![0.0; stride],
+            span_out: vec![0.0; stride],
+            scratch32,
         }));
         Ok(())
     }
@@ -1208,6 +1551,7 @@ impl CymbalEngine {
                     audio_drive,
                     phi_si: Vec::new(),
                     drive_norm_sq,
+                    phi_si_coupled: Vec::new(),
                 });
             }
             s.queued
@@ -1430,6 +1774,7 @@ impl CymbalEngine {
                     audio_drive: Vec::new(),
                     phi_si,
                     drive_norm_sq: 0.0,
+                    phi_si_coupled: Vec::new(),
                 });
                 s.queued
                     .sort_by_key(|q| (q.start_sample, q.priority, q.event_index));
@@ -1456,6 +1801,7 @@ impl CymbalEngine {
                     audio_drive,
                     phi_si,
                     drive_norm_sq,
+                    phi_si_coupled: Vec::new(),
                 });
                 s.queued
                     .sort_by_key(|q| (q.start_sample, q.priority, q.event_index));
@@ -1469,6 +1815,10 @@ impl CymbalEngine {
                 for &orig_k in &s.lin_orig_indices {
                     lin_audio_drive.push(spatial_full[orig_k] * s.bank.excitation_gains[orig_k]);
                 }
+                let mut phi_si_coupled = Vec::with_capacity(s.coupled_pos_in_all.len());
+                for &pos in &s.coupled_pos_in_all {
+                    phi_si_coupled.push(phi_si[pos]);
+                }
                 s.queued.push(ScheduledStrike {
                     start_sample,
                     priority: 1,
@@ -1480,6 +1830,7 @@ impl CymbalEngine {
                     audio_drive: lin_audio_drive,
                     phi_si,
                     drive_norm_sq: 0.0,
+                    phi_si_coupled,
                 });
                 s.queued
                     .sort_by_key(|q| (q.start_sample, q.priority, q.event_index));
@@ -1499,8 +1850,14 @@ impl CymbalEngine {
     pub fn render_block(&mut self, out: &mut [f64]) {
         match &mut self.core {
             EngineCore::LegacyLinear(e) => e.render_block(out),
-            EngineCore::DeterministicHertz(s) => render_deterministic_hertz_block(s, out),
-            EngineCore::Unified(s) => render_unified_block(s, out),
+            EngineCore::DeterministicHertz(s) => match s.backend {
+                ComputeBackend::F64Reference => render_deterministic_hertz_block(s, out),
+                _ => render_deterministic_hertz_block_opt(s, out),
+            },
+            EngineCore::Unified(s) => match s.backend {
+                ComputeBackend::F64Reference => render_unified_block(s, out),
+                _ => render_unified_block_opt(s, out),
+            },
             EngineCore::FullSav(s) => render_full_sav_block(s, out),
         }
     }
@@ -1564,7 +1921,13 @@ fn build_full_sav_core(
     let substeps_int = (stick.substeps / ov).max(2);
     let dt_sub = dt_int / (substeps_int as f64);
 
-    let mut sav = SavNonlinearState::new(&bank, nl_bank, sr, config.sav_disable_damping)?;
+    let mut sav = SavNonlinearState::new_with_backend(
+        &bank,
+        nl_bank,
+        sr,
+        config.sav_disable_damping,
+        config.backend,
+    )?;
     if let Some(g) = config.sav_relaxation_override {
         sav.set_relaxation_factor(g);
     }
@@ -1657,6 +2020,7 @@ fn build_full_sav_core(
 
     let m_all = all_active_indices.len();
     let m_lin = lin_orig_indices.len();
+    let n_nl_alloc = sav.n_coupled();
     let choke_sample = config
         .choke_time_s
         .map(|t| (t * (sr as f64)).round_ties_even() as u64);
@@ -1695,10 +2059,12 @@ fn build_full_sav_core(
         lin_delay_head: 0,
         sample_clock: 0,
         queued: Vec::new(),
-        active_pulses: Vec::new(),
+        active_pulses: Vec::with_capacity(64),
         active_contact: None,
         external_channels: Vec::new(),
         diagnostics: Vec::new(),
+        f_nl_buf: vec![0.0; n_nl_alloc],
+        hertz_lin_buf: Vec::with_capacity(m_lin),
     })
 }
 
@@ -2044,7 +2410,10 @@ fn render_full_sav_block(s: &mut FullSavEngineState, out: &mut [f64]) {
     let j_scale = s.sav.physical_impulse_scale();
     let gain = s.output_gain;
 
-    let mut f_nl_buf = vec![0.0_f64; n_nl];
+    let mut f_nl_buf = std::mem::take(&mut s.f_nl_buf);
+    if f_nl_buf.len() != n_nl {
+        f_nl_buf.resize(n_nl, 0.0);
+    }
     let mut sav_ov_out = [0.0_f64; 8];
 
     for slot in out.iter_mut() {
@@ -2081,10 +2450,7 @@ fn render_full_sav_block(s: &mut FullSavEngineState, out: &mut [f64]) {
                 }
                 let mut sp = strike.stick_params;
                 sp.substeps = s.substeps_int;
-                let mut phi_si_coupled = Vec::with_capacity(n_nl);
-                for &pos in &s.coupled_pos_in_all {
-                    phi_si_coupled.push(strike.phi_si[pos]);
-                }
+                let phi_si_coupled = strike.phi_si_coupled;
                 let contact = ActiveHertzContact::begin(
                     strike.event_index,
                     &strike.event,
@@ -2107,7 +2473,7 @@ fn render_full_sav_block(s: &mut FullSavEngineState, out: &mut [f64]) {
 
         // 2. Step oversampled SAV (`ov` internal steps per 48 kHz audio sample)
         let mut hertz_f_sum_48 = 0.0_f64;
-        let mut hertz_lin_drive_opt: Option<Vec<f64>> = None;
+        let mut hertz_lin_drive_set = false;
 
         for (sub_i, sav_slot) in sav_ov_out.iter_mut().enumerate().take(ov) {
             let n_int = base_int + (sub_i as u64);
@@ -2130,8 +2496,10 @@ fn render_full_sav_block(s: &mut FullSavEngineState, out: &mut [f64]) {
                         f_nl_buf[k] += f_n_si * phi_si_c[k];
                     }
                     hertz_f_sum_48 += f_n_si;
-                    if hertz_lin_drive_opt.is_none() {
-                        hertz_lin_drive_opt = Some(lin_drv.clone());
+                    if !hertz_lin_drive_set {
+                        s.hertz_lin_buf.clear();
+                        s.hertz_lin_buf.extend_from_slice(lin_drv);
+                        hertz_lin_drive_set = true;
                     }
                 }
                 if separated {
@@ -2185,10 +2553,10 @@ fn render_full_sav_block(s: &mut FullSavEngineState, out: &mut [f64]) {
             s.lin_z_im[k] = ar * zi + ai * zr;
         }
 
-        if let Some(lin_drv) = hertz_lin_drive_opt {
+        if hertz_lin_drive_set {
             let f_48 = (hertz_f_sum_48 / (ov as f64)) / j_scale;
             if f_48 != 0.0 {
-                for (k, &drv_k) in lin_drv.iter().enumerate().take(m_lin) {
+                for (k, &drv_k) in s.hertz_lin_buf.iter().enumerate().take(m_lin) {
                     let fk = f_48 * drv_k;
                     s.lin_z_re[k] += s.lin_b_re[k] * fk;
                     s.lin_z_im[k] += s.lin_b_im[k] * fk;
@@ -2247,5 +2615,245 @@ fn render_full_sav_block(s: &mut FullSavEngineState, out: &mut [f64]) {
 
         *slot = (sav_audio + lin_aligned) * gain + s.dry_mix * dry_sum;
         s.sample_clock = n + 1;
+    }
+    s.f_nl_buf = f_nl_buf;
+}
+
+/// Optimized (`F64Optimized` / `F32`) Deterministic-Hertz renderer.
+///
+/// Contact samples are delegated to the exact `f64` reference step (Hertz contact always runs in
+/// `f64`). Free-decay spans between events are processed by the register-blocked span kernel;
+/// spans are additionally split at absolute 64-sample boundaries where the `F32` backend flushes
+/// near-zero states, so results are independent of the host block partition.
+fn render_deterministic_hertz_block_opt(s: &mut DeterministicHertzState, out: &mut [f64]) {
+    let total = out.len();
+    let gain = s.output_gain;
+    let mut pos = 0usize;
+    while pos < total {
+        let n = s.sample_clock;
+        let next_q = s.queued.first().map(|q| q.start_sample);
+        let free = s.active_contact.is_none() && next_q.is_none_or(|q| q > n);
+        if !free {
+            render_deterministic_hertz_block(s, &mut out[pos..pos + 1]);
+            pos += 1;
+            continue;
+        }
+        let choked = s.choke_sample.is_some_and(|c| n >= c);
+        let mut span = (total - pos).min(64 - (n % 64) as usize);
+        if let Some(q) = next_q {
+            span = span.min((q - n) as usize);
+        }
+        if let Some(c) = s.choke_sample {
+            if !choked {
+                span = span.min((c - n) as usize);
+            }
+        }
+        let slice = &mut out[pos..pos + span];
+        let silent = s.z_si_re.iter().all(|&v| v == 0.0) && s.z_si_im.iter().all(|&v| v == 0.0);
+        if silent {
+            slice.fill(0.0);
+        } else {
+            let cm = if choked { s.choke_mult } else { 1.0 };
+            if s.backend == ComputeBackend::F32 {
+                let sc = &mut s.scratch32;
+                sc.load_state(&s.z_si_re, &s.z_si_im, n.is_multiple_of(64));
+                let tile = &mut sc.out[..span];
+                tile.fill(0.0);
+                modal_multi_drive_block_f32(
+                    &mut sc.z_re,
+                    &mut sc.z_im,
+                    &sc.a_re,
+                    &sc.a_im,
+                    &sc.b_re,
+                    &sc.b_im,
+                    &sc.gam_re,
+                    &sc.gam_im,
+                    &[],
+                    cm as f32,
+                    &[],
+                    tile,
+                );
+                for (d, &y) in slice.iter_mut().zip(tile.iter()) {
+                    *d = (y as f64) * gain;
+                }
+                sc.store_state(&mut s.z_si_re, &mut s.z_si_im);
+            } else {
+                slice.fill(0.0);
+                modal_multi_drive_block_f64(
+                    &mut s.z_si_re,
+                    &mut s.z_si_im,
+                    &s.a0_re,
+                    &s.a0_im,
+                    &s.a0_re,
+                    &s.a0_im,
+                    &s.gam_si_re,
+                    &s.gam_si_im,
+                    &[],
+                    cm,
+                    &[],
+                    slice,
+                );
+                for y in slice.iter_mut() {
+                    *y *= gain;
+                }
+            }
+        }
+        s.sample_clock = n + (span as u64);
+        pos += span;
+    }
+}
+
+/// Optimized (`F64Optimized` / `F32`) Unified renderer.
+///
+/// Samples with discrete activity (strike/mallet/brush pulses, Hertz contact, external audio,
+/// Brush runtime, Sizzle) are delegated to the exact `f64` reference per-sample step. Quiet spans
+/// (free decay + Mechanism A noise drive + Mechanism E shimmer + OU-drifted poles) are fused into
+/// one register-blocked span kernel per control quantum. Mechanisms C/D (quantum updates) and all
+/// PRNG draws run in `f64` in exactly the reference order, so the stochastic realisation is
+/// identical across backends; only modal arithmetic precision / summation order differ.
+fn render_unified_block_opt(s: &mut UnifiedEngineState, out: &mut [f64]) {
+    let total = out.len();
+    let gain = s.output_gain;
+    let mut pos = 0usize;
+    while pos < total {
+        let n = s.sample_clock;
+        let next_q = s.queued.first().map(|q| q.start_sample);
+        let ext_active = s
+            .external_channels
+            .iter()
+            .any(|ch| n >= ch.start_sample && ((n - ch.start_sample) as usize) < ch.samples.len());
+        let quiet = s.active_pulses.is_empty()
+            && s.active_contact.is_none()
+            && s.brush_runtime.is_none()
+            && s.sizzle.is_none()
+            && !ext_active
+            && next_q.is_none_or(|q| q > n);
+        if !quiet {
+            render_unified_block(s, &mut out[pos..pos + 1]);
+            pos += 1;
+            continue;
+        }
+
+        let choked = s.choke_sample.is_some_and(|c| n >= c);
+        // Same position as the reference: quantum update first (no-op unless on a boundary).
+        s.stoch.maybe_update_quantum(
+            choked,
+            &mut s.z_re,
+            &mut s.z_im,
+            &s.omega_0,
+            &s.omega_d,
+            &s.sigma,
+        );
+        let at_boundary = s.stoch.at_quantum_boundary();
+        let mut span = (total - pos).min(s.stoch.samples_left_in_quantum());
+        if let Some(q) = next_q {
+            span = span.min((q - n) as usize);
+        }
+        if let Some(c) = s.choke_sample {
+            if !choked {
+                span = span.min((c - n) as usize);
+            }
+        }
+        for ch in &s.external_channels {
+            if ch.start_sample > n {
+                span = span.min((ch.start_sample - n) as usize);
+            }
+        }
+        let stride = s.span_stride;
+        s.stoch
+            .fill_noise_span(choked, span, stride, &mut s.span_series, &mut s.span_shim);
+        let p_n = s.stoch.active_drive_points();
+        let cm = if choked { s.choke_mult } else { 1.0 };
+
+        if s.backend == ComputeBackend::F32 {
+            let sc = &mut s.scratch32;
+            sc.load_state(&s.z_re, &s.z_im, at_boundary);
+            {
+                let (a_re, a_im, b_re, b_im) = s.stoch.active_poles();
+                sc.load_poles(a_re, a_im, b_re, b_im);
+            }
+            for p in 0..p_n {
+                for t in 0..span {
+                    sc.series[p * stride + t] = s.span_series[p * stride + t] as f32;
+                }
+            }
+            let (ser_head, _) = sc.series.split_at(4 * stride);
+            let ser: [&[f32]; 4] = [
+                &ser_head[0..span],
+                &ser_head[stride..stride + span],
+                &ser_head[2 * stride..2 * stride + span],
+                &ser_head[3 * stride..3 * stride + span],
+            ];
+            let empty: &[f32] = &[];
+            let drv: [&[f32]; 4] = [
+                sc.drives.first().map_or(empty, Vec::as_slice),
+                sc.drives.get(1).map_or(empty, Vec::as_slice),
+                sc.drives.get(2).map_or(empty, Vec::as_slice),
+                sc.drives.get(3).map_or(empty, Vec::as_slice),
+            ];
+            let tile = &mut sc.out[..span];
+            tile.fill(0.0);
+            modal_multi_drive_block_f32(
+                &mut sc.z_re,
+                &mut sc.z_im,
+                &sc.a_re,
+                &sc.a_im,
+                &sc.b_re,
+                &sc.b_im,
+                &sc.gam_re,
+                &sc.gam_im,
+                &drv[..p_n],
+                cm as f32,
+                &ser[..p_n],
+                tile,
+            );
+            for (d, &y) in s.span_out[..span].iter_mut().zip(tile.iter()) {
+                *d = y as f64;
+            }
+            sc.store_state(&mut s.z_re, &mut s.z_im);
+        } else {
+            let (a_re, a_im, b_re, b_im) = s.stoch.active_poles();
+            let pd = s.stoch.point_drives();
+            let empty: &[f64] = &[];
+            let drv: [&[f64]; 4] = [
+                pd.first().map_or(empty, Vec::as_slice),
+                pd.get(1).map_or(empty, Vec::as_slice),
+                pd.get(2).map_or(empty, Vec::as_slice),
+                pd.get(3).map_or(empty, Vec::as_slice),
+            ];
+            let ser_all = &s.span_series;
+            let ser: [&[f64]; 4] = [
+                &ser_all[0..span],
+                &ser_all[stride..stride + span],
+                &ser_all[2 * stride..2 * stride + span],
+                &ser_all[3 * stride..3 * stride + span],
+            ];
+            let tile = &mut s.span_out[..span];
+            tile.fill(0.0);
+            modal_multi_drive_block_f64(
+                &mut s.z_re,
+                &mut s.z_im,
+                a_re,
+                a_im,
+                b_re,
+                b_im,
+                &s.gam_re,
+                &s.gam_im,
+                &drv[..p_n],
+                cm,
+                &ser[..p_n],
+                tile,
+            );
+        }
+
+        for t in 0..span {
+            let modal_scaled = s.span_out[t] * gain;
+            let stoch_scaled = s.span_shim[t] * gain;
+            s.stoch.record_output_energy(modal_scaled, stoch_scaled);
+            s.modal_rms_sq += modal_scaled * modal_scaled;
+            out[pos + t] = modal_scaled + stoch_scaled;
+        }
+        s.sample_clock = n + (span as u64);
+        pos += span;
     }
 }

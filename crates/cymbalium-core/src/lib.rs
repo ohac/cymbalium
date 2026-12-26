@@ -24,6 +24,7 @@ pub mod filter;
 pub mod hertz;
 pub mod hihat;
 pub mod json;
+pub mod kernels;
 pub mod mode_bank;
 pub mod nonlinear_sav;
 pub mod prng;
@@ -53,6 +54,7 @@ pub use hertz::{stick_stiffness_for_hardness, HertzStickParams, StrikeContactDia
 pub use hihat::{
     HiHatConfig, HiHatDiagnostics, HiHatEngine, HiHatPairParams, HiHatPreset, PedalControlPoint,
 };
+pub use kernels::ComputeBackend;
 pub use mode_bank::{ModeBank, ModeBankManifest, ValidationSummary};
 pub use nonlinear_sav::{
     NonlinearCouplingBank, NonlinearCouplingManifest, SavDiagnostics, SavNonlinearState,
@@ -462,5 +464,246 @@ mod tests {
         let err = CymbalEngine::new(&preset, CymbalEngineConfig::new(48_000, QualityTier::Full))
             .unwrap_err();
         assert!(err.to_string().contains("nonlinear_manifest"));
+    }
+
+    #[test]
+    fn cy6d_backends_block_size_invariant_and_accurate() {
+        let bank = make_synthetic_bank(
+            &[
+                120.0, 310.0, 920.0, 2450.0, 6100.0, 9800.0, 14200.0, 17500.0,
+            ],
+            &[0.5, 0.9, 1.4, 2.2, 5.1, 7.5, 11.0, 15.0],
+        );
+        let preset = CymbalPreset::from_bank(bank.clone(), HertzStickParams::default());
+        let evs = vec![
+            StrikeEvent::at_zone("bow", 0.01, 0.72, 0.65, 0.1).unwrap(),
+            StrikeEvent::at_zone("edge", 0.08, 0.85, 0.70, 1.3).unwrap(),
+        ];
+
+        // 1. LinearModalEngine F64Ref vs F64Opt vs F32
+        let mut e_ref = LinearModalEngine::new(bank.clone(), EngineConfig::new(48_000)).unwrap();
+        let a_ref = e_ref.render_events_offline(&evs, 0.40).unwrap();
+
+        for &backend in &[ComputeBackend::F64Optimized, ComputeBackend::F32] {
+            let mut e_w = LinearModalEngine::new(
+                bank.clone(),
+                EngineConfig::new(48_000).with_backend(backend),
+            )
+            .unwrap();
+            let whole = e_w.render_events_offline(&evs, 0.40).unwrap();
+            assert!(compute_audio_stats(&whole).all_finite);
+
+            let max_err = a_ref
+                .iter()
+                .zip(&whole)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if backend == ComputeBackend::F64Optimized {
+                assert!(max_err < 1e-12, "Linear f64-opt max_err={max_err}");
+            } else {
+                assert!(max_err < 5e-4, "Linear f32 max_err={max_err}");
+            }
+
+            for &blk in &[1usize, 37, 64, 128, 513] {
+                let mut e_b = LinearModalEngine::new(
+                    bank.clone(),
+                    EngineConfig::new(48_000).with_backend(backend),
+                )
+                .unwrap();
+                e_b.schedule_strikes(&evs).unwrap();
+                let mut chunked = vec![0.0_f64; whole.len()];
+                let mut pos = 0;
+                while pos < chunked.len() {
+                    let end = (pos + blk).min(chunked.len());
+                    e_b.render_block(&mut chunked[pos..end]);
+                    pos = end;
+                }
+                assert_eq!(
+                    whole, chunked,
+                    "Linear {backend:?} block size {blk} diverged"
+                );
+            }
+        }
+
+        // 2. DeterministicHertz & Unified (with stochastic) block-size invariance
+        for &stoch_on in &[false, true] {
+            for &backend in &[ComputeBackend::F64Optimized, ComputeBackend::F32] {
+                let mut cfg = CymbalEngineConfig::new(48_000, QualityTier::Standard);
+                cfg.backend = backend;
+                if stoch_on {
+                    cfg.stochastic = StochasticConfig::medium();
+                }
+                let mut e_w = CymbalEngine::new(&preset, cfg.clone()).unwrap();
+                let whole = e_w.render_events_offline(&evs, 0.30).unwrap();
+                assert!(compute_audio_stats(&whole).all_finite);
+
+                for &blk in &[1usize, 19, 48, 64, 137] {
+                    let mut e_b = CymbalEngine::new(&preset, cfg.clone()).unwrap();
+                    e_b.schedule_strikes(&evs).unwrap();
+                    let mut chunked = vec![0.0_f64; whole.len()];
+                    let mut pos = 0;
+                    while pos < chunked.len() {
+                        let end = (pos + blk).min(chunked.len());
+                        e_b.render_block(&mut chunked[pos..end]);
+                        pos = end;
+                    }
+                    assert_eq!(
+                        whole, chunked,
+                        "CymbalEngine stoch={stoch_on} {backend:?} blk={blk} diverged"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cy6d_f32_low_freq_long_t60_high_q_and_silence_choke() {
+        // Low freq (95 Hz), long T60 (6.0 s), high-Q mode
+        let t60_target = 6.0_f64;
+        let sigma = LN_1000 / t60_target;
+        let bank = make_synthetic_bank(
+            &[95.0, 240.0, 1000.0, 4000.0],
+            &[sigma, sigma, sigma, sigma * 1.5],
+        );
+        let mut e_ref = LinearModalEngine::new(bank.clone(), EngineConfig::new(48_000)).unwrap();
+        let mut e_f32 = LinearModalEngine::new(
+            bank.clone(),
+            EngineConfig::new(48_000).with_backend(ComputeBackend::F32),
+        )
+        .unwrap();
+
+        // Zero input -> exact 0.0
+        let mut sil = vec![1.0_f32; 512];
+        e_f32.render_block_f32(&mut sil);
+        assert!(sil.iter().all(|&x| x == 0.0));
+        e_f32.reset();
+
+        // Weak + strong strike and 10 s decay (no NaN/Inf, matches T60)
+        let ev = StrikeEvent::new(0.0, 0.7, 0.0, 0.85, 0.65, None).unwrap();
+        let a_ref = e_ref
+            .render_events_offline(std::slice::from_ref(&ev), 10.0)
+            .unwrap();
+        let a_f32 = e_f32
+            .render_events_offline(std::slice::from_ref(&ev), 10.0)
+            .unwrap();
+        assert!(compute_audio_stats(&a_f32).all_finite);
+
+        let rms_win = |buf: &[f64], t_s: f64| -> f64 {
+            let s0 = (t_s * 48_000.0) as usize;
+            let len = 4800;
+            (buf[s0..s0 + len].iter().map(|&x| x * x).sum::<f64>() / (len as f64)).sqrt()
+        };
+        let drop_ref = 20.0 * (rms_win(&a_ref, 0.5) / rms_win(&a_ref, 3.5)).log10();
+        let drop_f32 = 20.0 * (rms_win(&a_f32, 0.5) / rms_win(&a_f32, 3.5)).log10();
+        assert!(
+            (drop_ref - drop_f32).abs() < 0.25,
+            "f32 T60 drift too large: ref={drop_ref:.3} dB vs f32={drop_f32:.3} dB"
+        );
+
+        // Choke via trigger_choke_at_offset on Light with enable_runtime_choke = true
+        let preset = CymbalPreset::from_bank(bank, HertzStickParams::default());
+        let mut cfg = CymbalEngineConfig::new(48_000, QualityTier::Light);
+        cfg.backend = ComputeBackend::F32;
+        cfg.enable_runtime_choke = true;
+        let mut eng = CymbalEngine::new(&preset, cfg).unwrap();
+        assert_eq!(eng.latency_samples(), 0);
+        assert!(eng.estimated_tail_s() > 5.0);
+        assert!(eng.dsp_state_bytes() > 0);
+        eng.schedule_strike_at_offset(0, &ev).unwrap();
+        let mut head = vec![0.0_f32; 4800];
+        eng.render_block_f32(&mut head);
+        assert!(head.iter().any(|&x| x.abs() > 1e-4));
+        eng.trigger_choke_at_offset(0).unwrap();
+        let mut tail = vec![0.0_f32; 24_000];
+        eng.render_block_f32(&mut tail);
+        let tail_rms = (tail[19_200..]
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            / 4800.0)
+            .sqrt();
+        assert!(
+            tail_rms < 1e-6,
+            "choke failed to silence f32 engine: rms={tail_rms}"
+        );
+    }
+
+    #[test]
+    fn cy6d_preset_from_memory_matches_metadata() {
+        let (manifest, bin) = make_synthetic_bank_raw(&[440.0, 880.0], &[1.0, 2.0]);
+        let manifest_json = format!(
+            r#"{{
+  "format_version": "{}",
+  "instrument_id": "{}",
+  "display_name": "{}",
+  "family": "{}",
+  "description": "{}",
+  "generator_version": "{}",
+  "source_artifact_hash": "{}",
+  "sample_rate_origin_hz": {},
+  "mode_count": {},
+  "radial_grid_len": {},
+  "mixing_block_count": 0,
+  "binary_file": "{}",
+  "binary_endianness": "little",
+  "binary_float_type": "f64",
+  "binary_byte_length": {},
+  "binary_sha256": "{}",
+  "provenance": {{
+    "origin_phase": "test",
+    "physical_model": "synthetic",
+    "calibration_basis": "none",
+    "license_status": "MIT",
+    "redistribution_note": "test"
+  }},
+  "geometry_material": {{
+    "profile_type": "flat_plate",
+    "diameter_m": 0.508,
+    "thickness_summary": "1.2 mm",
+    "density_kg_m3": 8600.0,
+    "youngs_modulus_pa": 1.05e11,
+    "poissons_ratio": 0.33,
+    "shell_mass_kg": 2.0
+  }},
+  "normalization": {{
+    "modal_mass": "unit_modal_mass",
+    "output_gain": 1.0,
+    "reference_impulse_scale": 0.1,
+    "default_contact_time_ms": 0.18,
+    "bell_radius_norm": 0.20,
+    "bow_radius_norm": 0.62,
+    "edge_radius_norm": 0.94,
+    "stick_hardness_scale": 1.0,
+    "bell_hardness_scale": 1.0,
+    "bell_level_trim_db": 0.0
+  }}
+}}"#,
+            manifest.format_version,
+            manifest.instrument_id,
+            manifest.display_name,
+            manifest.family,
+            manifest.description,
+            manifest.generator_version,
+            manifest.source_artifact_hash,
+            manifest.sample_rate_origin_hz,
+            manifest.mode_count,
+            manifest.radial_grid_len,
+            manifest.binary_file,
+            manifest.binary_byte_length,
+            manifest.binary_sha256,
+        );
+        let preset = CymbalPreset::from_memory(None, (&manifest_json, &bin), None, None).unwrap();
+        assert_eq!(preset.preset_id, "test_synthetic");
+        assert!(preset.mode_banks_memory_bytes() > 0);
+        assert_eq!(
+            ComputeBackend::parse("f64-ref").unwrap(),
+            ComputeBackend::F64Reference
+        );
+        assert_eq!(
+            ComputeBackend::parse("f64").unwrap(),
+            ComputeBackend::F64Optimized
+        );
+        assert_eq!(ComputeBackend::parse("f32").unwrap(), ComputeBackend::F32);
+        assert!(ComputeBackend::parse("invalid").is_err());
     }
 }

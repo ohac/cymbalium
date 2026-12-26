@@ -18,6 +18,7 @@
             cargo
             rustfmt
             clippy
+            lld
             git
             python3
           ];
@@ -40,10 +41,31 @@
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "cymbalium";
-          version = "0.1.0-cy6a";
+          version = "0.4.0-cy6d";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           buildAndTestSubdir = ".";
+          cargoBuildFlags = [ "-p" "cymbalium-cli" ];
+          cargoTestFlags = [ "--workspace" ];
+
+          # Bundle presets & binary CMYM/CMYN assets so the installed CLI runs from any directory
+          # with zero dependency on repository absolute paths.
+          postInstall = ''
+            mkdir -p $out/share/cymbalium
+            cp -r presets $out/share/cymbalium/presets
+            mkdir -p $out/share/cymbalium/assets
+            cp -r assets/modes $out/share/cymbalium/assets/modes
+            cp -r assets/nonlinear $out/share/cymbalium/assets/nonlinear
+          '';
+
+          postInstallCheck = ''
+            (
+              cd "$TMPDIR"
+              "$out/bin/cymbalium" list-presets > /dev/null
+              "$out/bin/cymbalium" validate cy1_plate_32 > /dev/null
+              "$out/bin/cymbalium" info cy4_natural_ride --backend f32 > /dev/null
+            )
+          '';
         };
       });
     };

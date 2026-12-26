@@ -89,7 +89,7 @@ fn cli_rejects_invalid_combinations_and_future_deferred_features() {
         .expect("run cymbalium");
     assert!(!out_hh_full.status.success());
 
-    // Deferred CY6d/CY7 flags must fail explicitly
+    // Deferred CY7 flags must fail explicitly
     for bad in ["--clap", "--vst3", "--gui", "--functone-abi"] {
         let out = Command::new(cli_bin())
             .args([
@@ -104,4 +104,63 @@ fn cli_rejects_invalid_combinations_and_future_deferred_features() {
             .expect("run cymbalium");
         assert!(!out.status.success(), "expected failure for {bad}");
     }
+
+    // Invalid backend must fail explicitly
+    let out_bad_backend = Command::new(cli_bin())
+        .args([
+            "render-hit",
+            "--mode",
+            plate32.to_str().unwrap(),
+            "--out",
+            "/tmp/unused_cy6d.wav",
+            "--backend",
+            "gpu-cuda",
+        ])
+        .output()
+        .expect("run cymbalium");
+    assert!(!out_bad_backend.status.success());
+    assert!(String::from_utf8_lossy(&out_bad_backend.stderr).contains("backend"));
+}
+
+#[test]
+fn cli_list_presets_and_id_lookup_with_backends() {
+    let root = workspace_root();
+    let presets_dir = root.join("presets");
+
+    let out_list = Command::new(cli_bin())
+        .args([
+            "list-presets",
+            "--presets-dir",
+            presets_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run list-presets");
+    assert!(
+        out_list.status.success(),
+        "list-presets failed: {}",
+        String::from_utf8_lossy(&out_list.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_list.stdout);
+    assert!(stdout.contains("cy4_natural_ride"));
+    assert!(stdout.contains("cy5_hihat_14_pair"));
+
+    // Resolve by preset ID from /tmp without absolute repo paths in the preset arg
+    let out_info = Command::new(cli_bin())
+        .current_dir("/tmp")
+        .args([
+            "info",
+            "cy1_plate_32",
+            "--presets-dir",
+            presets_dir.to_str().unwrap(),
+            "--backend",
+            "f32",
+        ])
+        .output()
+        .expect("run info by id");
+    assert!(
+        out_info.status.success(),
+        "info by id failed: {}",
+        String::from_utf8_lossy(&out_info.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_info.stdout).contains("backend=f32"));
 }

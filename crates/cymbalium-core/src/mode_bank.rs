@@ -182,6 +182,36 @@ impl ModeBank {
         Self::from_manifest_and_bytes(manifest, &bytes)
     }
 
+    /// Parse manifest JSON and binary payload purely from memory (zero filesystem I/O, WASM-ready!).
+    pub fn from_manifest_json_and_bytes(manifest_json: &str, bytes: &[u8]) -> Result<Self> {
+        let root = parse_json(manifest_json)?;
+        let manifest = parse_manifest(&root)?;
+        Self::from_manifest_and_bytes(manifest, bytes)
+    }
+
+    /// Approximate in-memory footprint of this mode bank's numeric buffers [bytes].
+    pub fn memory_bytes(&self) -> usize {
+        let m = self.frequencies_hz.len();
+        let mix_bytes: usize = self
+            .mixing_blocks
+            .iter()
+            .map(|b| b.indices.len() * 8 + b.c_matrix.len() * 8)
+            .sum();
+        m * (5 * 8 + 2 * 4 + 1)
+            + self.radial_grid.len() * 8
+            + self.radial_profiles.len() * 8
+            + mix_bytes
+    }
+
+    /// Maximum modal `T60 = ln(1000) / sigma_k` across all modes [s].
+    pub fn max_t60_s(&self) -> f64 {
+        self.decay_rates
+            .iter()
+            .filter(|&&s| s > 0.0)
+            .map(|&s| LN_1000 / s)
+            .fold(0.0_f64, f64::max)
+    }
+
     /// Parse and strictly validate binary payload against its manifest.
     pub fn from_manifest_and_bytes(manifest: ModeBankManifest, bytes: &[u8]) -> Result<Self> {
         if manifest.format_version != FORMAT_VERSION_STR {

@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use crate::error::{CymbaliumError, Result};
 use crate::filter::StreamingDecimator;
 use crate::json::{parse_json, JsonValue};
+use crate::kernels::{
+    sav_eval_potential_and_grad_f64, sav_eval_potential_and_grad_hybrid_f32, ComputeBackend,
+};
 use crate::mode_bank::{ModeBank, ProvenanceInfo};
 use crate::sha256::sha256_hex;
 
@@ -222,6 +225,18 @@ impl NonlinearCouplingBank {
         Ok(bank)
     }
 
+    /// Parse CMYN v1 manifest JSON and binary payload purely from memory (zero filesystem I/O, WASM-ready!).
+    pub fn from_manifest_json_and_bytes(manifest_json: &str, bytes: &[u8]) -> Result<Self> {
+        let root = parse_json(manifest_json)?;
+        let manifest = parse_nl_manifest(&root)?;
+        Self::from_manifest_and_bytes(manifest, bytes)
+    }
+
+    /// Approximate in-memory footprint of the nonlinear coupling tensors [bytes].
+    pub fn memory_bytes(&self) -> usize {
+        self.coupled_indices.len() * 8 + self.l_mat.len() * 8 + self.s_tensor.len() * 8
+    }
+
     pub fn validate_basic(&self) -> Result<()> {
         let m = &self.manifest;
         if !(1..=8).contains(&m.oversample) {
@@ -335,6 +350,7 @@ pub struct SavDiagnostics {
 #[derive(Debug, Clone)]
 pub struct SavNonlinearState {
     coupling: NonlinearCouplingBank,
+    backend: ComputeBackend,
     sample_rate: u32,
     oversample: usize,
     dt: f64,
@@ -346,7 +362,7 @@ pub struct SavNonlinearState {
     c0: f64,
     disable_damping: bool,
 
-    // Prewarped modal coefficients
+    // Prewarped modal coefficients (always f64 for exact pole & SAV energy accuracy)
     omega2: Vec<f64>,
     sigma: Vec<f64>,
     inv_a: Vec<f64>,
@@ -358,12 +374,18 @@ pub struct SavNonlinearState {
     psi_half: f64,
     e_init: f64,
 
+    // Optional f32 tensor caches for hybrid-precision SIMD contraction (F32 backend)
+    l_mat_f32: Vec<f32>,
+    s_tensor_f32: Vec<f32>,
+    q_f32_buf: Vec<f32>,
+    sq_row_f32_buf: Vec<f32>,
+
     // Scratch buffers (zero per-step heap allocations!)
-    sq_buf: Vec<f64>,   // R * N_nl
-    s_m_buf: Vec<f64>,  // R
-    l_m_buf: Vec<f64>,  // R
+    sq_buf: Vec<f64>, // R * N_nl (used by F64Reference; first N_nl used by F64Optimized)
+    s_m_buf: Vec<f64>, // R
+    l_m_buf: Vec<f64>, // R
     grad_buf: Vec<f64>, // N_nl
-    g_n_buf: Vec<f64>,  // N_nl
+    g_n_buf: Vec<f64>, // N_nl
     d_vec_buf: Vec<f64>,
 
     decimator: StreamingDecimator,
@@ -371,12 +393,29 @@ pub struct SavNonlinearState {
 }
 
 impl SavNonlinearState {
-    /// Construct a stateful SAV integrator for `coupling` coupled to `bank`.
+    /// Construct a stateful SAV integrator using `ComputeBackend::F64Reference`.
     pub fn new(
         bank: &ModeBank,
         coupling: NonlinearCouplingBank,
         sample_rate: u32,
         disable_damping: bool,
+    ) -> Result<Self> {
+        Self::new_with_backend(
+            bank,
+            coupling,
+            sample_rate,
+            disable_damping,
+            ComputeBackend::F64Reference,
+        )
+    }
+
+    /// Construct a stateful SAV integrator for `coupling` coupled to `bank` with an explicit backend.
+    pub fn new_with_backend(
+        bank: &ModeBank,
+        coupling: NonlinearCouplingBank,
+        sample_rate: u32,
+        disable_damping: bool,
+        backend: ComputeBackend,
     ) -> Result<Self> {
         coupling.validate_against_mode_bank(bank)?;
         let ov = coupling.manifest.oversample;
@@ -445,10 +484,23 @@ impl SavNonlinearState {
             ..SavDiagnostics::default()
         };
 
+        let (l_mat_f32, s_tensor_f32, q_f32_buf, sq_row_f32_buf) = if backend == ComputeBackend::F32
+        {
+            (
+                coupling.l_mat.iter().map(|&v| v as f32).collect(),
+                coupling.s_tensor.iter().map(|&v| v as f32).collect(),
+                vec![0.0_f32; n_nl],
+                vec![0.0_f32; n_nl],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+
         Ok(Self {
             include_quadratic: coupling.manifest.include_quadratic,
             include_cubic: coupling.manifest.include_cubic,
             coupling,
+            backend,
             sample_rate,
             oversample: ov,
             dt,
@@ -465,6 +517,10 @@ impl SavNonlinearState {
             q_curr: vec![0.0; n_nl],
             psi_half,
             e_init,
+            l_mat_f32,
+            s_tensor_f32,
+            q_f32_buf,
+            sq_row_f32_buf,
             sq_buf: vec![0.0; rank * n_nl],
             s_m_buf: vec![0.0; rank],
             l_m_buf: vec![0.0; rank],
@@ -474,6 +530,32 @@ impl SavNonlinearState {
             decimator: StreamingDecimator::new(ov)?,
             diag,
         })
+    }
+
+    /// Runtime memory footprint of SAV state and scratch buffers (excluding coupling bank) [bytes].
+    pub fn dsp_state_bytes(&self) -> usize {
+        (self.omega2.len()
+            + self.sigma.len()
+            + self.inv_a.len()
+            + self.out_weights.len()
+            + self.q_prev.len()
+            + self.q_curr.len()
+            + self.sq_buf.len()
+            + self.s_m_buf.len()
+            + self.l_m_buf.len()
+            + self.grad_buf.len()
+            + self.g_n_buf.len()
+            + self.d_vec_buf.len())
+            * 8
+            + (self.l_mat_f32.len()
+                + self.s_tensor_f32.len()
+                + self.q_f32_buf.len()
+                + self.sq_row_f32_buf.len())
+                * 4
+    }
+
+    pub fn backend(&self) -> ComputeBackend {
+        self.backend
     }
 
     pub fn oversample(&self) -> usize {
@@ -562,10 +644,44 @@ impl SavNonlinearState {
     /// Evaluate exact low-rank potential `V_nl(q_curr)` and populate `self.grad_buf = dV_nl/dq`.
     fn eval_potential_and_grad(&mut self) -> f64 {
         let gamma = self.gamma_nl;
-        self.grad_buf.fill(0.0);
         if gamma == 0.0 {
+            self.grad_buf.fill(0.0);
             return 0.0;
         }
+        match self.backend {
+            ComputeBackend::F64Optimized => {
+                return sav_eval_potential_and_grad_f64(
+                    self.n_nl,
+                    self.rank,
+                    gamma,
+                    self.include_quadratic,
+                    self.include_cubic,
+                    &self.q_curr,
+                    &self.coupling.l_mat,
+                    &self.coupling.s_tensor,
+                    &mut self.sq_buf[..self.n_nl],
+                    &mut self.grad_buf,
+                );
+            }
+            ComputeBackend::F32 => {
+                return sav_eval_potential_and_grad_hybrid_f32(
+                    self.n_nl,
+                    self.rank,
+                    gamma,
+                    self.include_quadratic,
+                    self.include_cubic,
+                    &self.q_curr,
+                    &mut self.q_f32_buf,
+                    &self.l_mat_f32,
+                    &self.s_tensor_f32,
+                    &mut self.sq_row_f32_buf,
+                    &mut self.grad_buf,
+                );
+            }
+            ComputeBackend::F64Reference => {}
+        }
+
+        self.grad_buf.fill(0.0);
         let n = self.n_nl;
         let r_cnt = self.rank;
         let q = &self.q_curr;
