@@ -7,5 +7,16 @@
   "mode_manifest": "../assets/modes/cy5_crash_18_medium.cmym.json",
   "output_gain": 3.5,
   "default_contact_time_ms": 0.24,
-  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT"
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+  "base_mode_manifest": "../assets/modes/cy5_crash_18_medium_base.cmym.json",
+  "hertz_stick": {
+    "stick_mass_kg": 0.023,
+    "contact_stiffness_base": 80000000.0,
+    "restitution_coeff": 0.58,
+    "max_impact_velocity_m_s": 6.8,
+    "velocity_exponent": 1.15,
+    "substeps": 4,
+    "max_contact_window_ms": 8.0,
+    "clearance_m": 0.00025
+  }
 }

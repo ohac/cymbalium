@@ -1,0 +1,16 @@
+{
+  "description": "Continuous re-strikes into an already-vibrating cymbal (identical to CY1-CY5.5 build_lingering_restrike_pattern)",
+  "duration_s": 6.0,
+  "adapt_zones": true,
+  "events": [
+    { "time_s": 0.05, "zone": "edge", "angle_rad": 0.00, "velocity": 0.75, "stick_hardness": 0.65 },
+    { "time_s": 0.55, "zone": "bow",  "angle_rad": 0.08, "velocity": 0.50, "stick_hardness": 0.65 },
+    { "time_s": 0.85, "zone": "bow",  "angle_rad": 0.16, "velocity": 0.58, "stick_hardness": 0.65 },
+    { "time_s": 1.08, "zone": "bow",  "angle_rad": 0.24, "velocity": 0.65, "stick_hardness": 0.65 },
+    { "time_s": 1.24, "zone": "bow",  "angle_rad": 0.32, "velocity": 0.70, "stick_hardness": 0.65 },
+    { "time_s": 1.36, "zone": "bow",  "angle_rad": 0.40, "velocity": 0.74, "stick_hardness": 0.65 },
+    { "time_s": 1.46, "zone": "bow",  "angle_rad": 0.48, "velocity": 0.78, "stick_hardness": 0.65 },
+    { "time_s": 1.54, "zone": "edge", "angle_rad": 0.56, "velocity": 0.85, "stick_hardness": 0.65 },
+    { "time_s": 2.30, "zone": "bell", "angle_rad": 0.64, "velocity": 0.72, "stick_hardness": 0.65 }
+  ]
+}

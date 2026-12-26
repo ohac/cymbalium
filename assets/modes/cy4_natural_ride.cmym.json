@@ -5,7 +5,7 @@
   "family": "ride",
   "description": "CY4-calibrated Natural Ride ported cleanly into the unified CY5 engine.",
   "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
-  "source_artifact_hash": "1b495ca4aa0a6b83d29498a771a3db1831375723df6bb8b194dbad6d70bc7873",
+  "source_artifact_hash": "b035f27cac49c6cdec6147e236321bbf953ddcbfced0a5ebcd2aead079ed91c0",
   "sample_rate_origin_hz": 48000,
   "mode_count": 512,
   "radial_grid_len": 256,
@@ -29,7 +29,7 @@
     "density_kg_m3": 8700.0,
     "youngs_modulus_pa": 85100000000.0,
     "poissons_ratio": 0.36,
-    "shell_mass_kg": 1.8397
+    "shell_mass_kg": 1.839652319930713
   },
   "normalization": {
     "modal_mass": "unit_modal_mass",

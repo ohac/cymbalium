@@ -1,0 +1,22 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy4_dark_jazz_ride",
+  "display_name": "CY4 Dark Jazz 20\" Ride (512 Modes)",
+  "family": "ride",
+  "description": "CY4 Dark Jazz Ride ported into the unified CY5 engine (warm wash, soft wood tip, restrained Bell).",
+  "mode_manifest": "../assets/modes/cy4_dark_jazz_ride.cmym.json",
+  "output_gain": 8.2,
+  "default_contact_time_ms": 0.36,
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+  "base_mode_manifest": "../assets/modes/cy4_dark_jazz_ride_base.cmym.json",
+  "hertz_stick": {
+    "stick_mass_kg": 0.0242,
+    "contact_stiffness_base": 33000000.0,
+    "restitution_coeff": 0.56,
+    "max_impact_velocity_m_s": 5.8,
+    "velocity_exponent": 1.18,
+    "substeps": 4,
+    "max_contact_window_ms": 8.0,
+    "clearance_m": 0.00025
+  }
+}

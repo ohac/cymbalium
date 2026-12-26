@@ -3,13 +3,16 @@
 
 Reads precomputed/cached CY1 plate and CY3/CY4/CY5 Sanders-Koiter FEM artifacts
 from the sibling `../cymbal-lab` repository and writes:
-  - `assets/modes/<id>.cmym.json` (manifest + provenance + normalization + SHA-256)
-  - `assets/modes/<id>.cmym.bin`  (little-endian f64 CMYM v1 binary payload)
-  - `presets/<id>.json`           (user-facing Preset JSON referencing the mode manifest)
+  - `assets/modes/<id>.cmym.json`      (manifest + provenance + normalization + SHA-256)
+  - `assets/modes/<id>.cmym.bin`       (little-endian f64 CMYM v1 binary payload)
+  - `assets/modes/<id>_base.cmym.json` (unhammered axisymmetric base bank for Minimal-Hertz)
+  - `assets/modes/<id>_base.cmym.bin`
+  - `presets/<id>.json`                (Preset JSON referencing active/base manifests & hertz_stick)
 
 Strict safety:
   - Enforces single-thread BLAS/OMP before importing NumPy/SciPy.
   - Never copies any external audio recordings.
+  - Preserves CY6a CMYM v1 binary compatibility 100%.
   - Explicitly tags provenance & pre-publication license review status per instrument.
 """
 
@@ -19,6 +22,7 @@ import hashlib
 import json
 import struct
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -106,8 +110,8 @@ def pack_cmym_v1(bank: ModalBank) -> tuple[bytes, int, int, int]:
     return payload, m, g, b_cnt
 
 
-def export_instrument(
-    instrument_id: str,
+def export_mode_bank(
+    bank_id: str,
     display_name: str,
     family: str,
     description: str,
@@ -117,21 +121,21 @@ def export_instrument(
     geometry_material: dict[str, Any],
     normalization: dict[str, Any],
     source_meta_blob: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[str, dict[str, Any]]:
     bin_bytes, m, g, b_cnt = pack_cmym_v1(bank)
     bin_sha = hashlib.sha256(bin_bytes).hexdigest()
     src_hash = hashlib.sha256(
         json.dumps(source_meta_blob, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
 
-    bin_name = f"{instrument_id}.cmym.bin"
-    manifest_name = f"{instrument_id}.cmym.json"
+    bin_name = f"{bank_id}.cmym.bin"
+    manifest_name = f"{bank_id}.cmym.json"
 
     _atomic_write_bytes(MODES_DIR / bin_name, bin_bytes)
 
     manifest = {
         "format_version": "cymbalium-modebank-v1",
-        "instrument_id": instrument_id,
+        "instrument_id": bank_id,
         "display_name": display_name,
         "family": family,
         "description": description,
@@ -151,11 +155,27 @@ def export_instrument(
         "normalization": normalization,
     }
     _atomic_write_json(MODES_DIR / manifest_name, manifest)
+    print(
+        f"  [EXPORT] {bank_id:27s} | M={m:4d} | G={g:3d} | blocks={b_cnt} "
+        f"| bytes={len(bin_bytes):7d} | sha256={bin_sha[:12]}..."
+    )
+    return manifest_name, manifest
 
-    # Also write a clean user-facing Preset JSON in `presets/`
-    preset = {
+
+def write_preset_json(
+    preset_id: str,
+    display_name: str,
+    family: str,
+    description: str,
+    manifest_name: str,
+    base_manifest_name: str | None,
+    normalization: dict[str, Any],
+    provenance: dict[str, str],
+    hertz_stick: dict[str, Any] | None = None,
+) -> None:
+    preset: dict[str, Any] = {
         "schema": "cymbalium-preset-v1",
-        "preset_id": instrument_id,
+        "preset_id": preset_id,
         "display_name": display_name,
         "family": family,
         "description": description,
@@ -164,16 +184,15 @@ def export_instrument(
         "default_contact_time_ms": normalization["default_contact_time_ms"],
         "provenance_license_status": provenance["license_status"],
     }
-    _atomic_write_json(PRESETS_DIR / f"{instrument_id}.json", preset)
-    print(
-        f"  [EXPORT] {instrument_id:22s} | M={m:4d} | G={g:3d} | blocks={b_cnt} "
-        f"| bytes={len(bin_bytes):7d} | sha256={bin_sha[:12]}..."
-    )
-    return manifest
+    if base_manifest_name is not None:
+        preset["base_mode_manifest"] = f"../assets/modes/{base_manifest_name}"
+    if hertz_stick is not None:
+        preset["hertz_stick"] = hertz_stick
+    _atomic_write_json(PRESETS_DIR / f"{preset_id}.json", preset)
 
 
 def main() -> None:
-    print("=== Exporting CY1 / CY3 / CY4 / CY5 Mode Banks to Cymbalium CMYM v1 ===")
+    print("=== Exporting CY1 / CY3 / CY4 / CY5 Mode Banks (Active + Minimal-Hertz Base) to CMYM v1 ===")
     sr = 48000
 
     # 1. CY1 Model B Plate (32 & 128 Modes — pure analytical Kirchhoff-Love plate, MIT clean!)
@@ -185,50 +204,53 @@ def main() -> None:
         assert cfg.plate_physical is not None
         a_rad = 0.5 * cfg.plate_physical.diameter_m
         mass_kg = float(np.pi * a_rad * a_rad * cfg.plate_physical.thickness_m * cfg.plate_physical.density_kg_m3)
-        export_instrument(
-            instrument_id=f"cy1_plate_{n_modes}",
-            display_name=f"CY1 Analytical Thin Plate ({n_modes} Modes)",
-            family="metallic_plate",
-            description=(
-                f"CY1 Model B analytical free-edge Kirchhoff-Love circular plate ({n_modes} modes). "
-                "Preserved for its clean musical metallic bell/percussion character."
-            ),
-            bank=bank,
-            sample_rate=sr,
-            provenance={
-                "origin_phase": "CY1",
-                "physical_model": "Analytical free-edge Kirchhoff-Love circular plate (Leissa 1969)",
-                "calibration_basis": "Pure analytical PDE + textbook B20 bronze constants (no external recordings)",
-                "license_status": "MIT_CLEAN",
-                "redistribution_note": "Derived purely from analytical equations; safe for MIT redistribution.",
-            },
-            geometry_material={
-                "profile_type": "flat_circular_plate",
-                "diameter_m": float(cfg.plate_physical.diameter_m),
-                "thickness_summary": f"uniform {cfg.plate_physical.thickness_m * 1e3:.2f} mm",
-                "density_kg_m3": float(cfg.plate_physical.density_kg_m3),
-                "youngs_modulus_pa": float(cfg.plate_physical.youngs_modulus_pa),
-                "poissons_ratio": float(cfg.plate_physical.poissons_ratio),
-                "shell_mass_kg": round(mass_kg, 4),
-            },
-            normalization={
-                "modal_mass": "unit_modal_mass",
-                "output_gain": float(cfg.synthesis.output_gain),
-                "reference_impulse_scale": 1.0,
-                "default_contact_time_ms": float(cfg.strike_defaults.contact_time_ms_base),
-                "bell_radius_norm": 0.18,
-                "bow_radius_norm": 0.62,
-                "edge_radius_norm": 0.96,
-                "stick_hardness_scale": 1.0,
-                "bell_hardness_scale": 1.0,
-                "bell_level_trim_db": 0.0,
-            },
-            source_meta_blob=cfg.to_dict(),
+        inst_id = f"cy1_plate_{n_modes}"
+        disp = f"CY1 Analytical Thin Plate ({n_modes} Modes)"
+        desc = (
+            f"CY1 Model B analytical free-edge Kirchhoff-Love circular plate ({n_modes} modes). "
+            "Preserved for its clean musical metallic bell/percussion character."
         )
+        prov = {
+            "origin_phase": "CY1",
+            "physical_model": "Analytical free-edge Kirchhoff-Love circular plate (Leissa 1969)",
+            "calibration_basis": "Pure analytical PDE + textbook B20 bronze constants (no external recordings)",
+            "license_status": "MIT_CLEAN",
+            "redistribution_note": "Derived purely from analytical equations; safe for MIT redistribution.",
+        }
+        geom = {
+            "profile_type": "flat_circular_plate",
+            "diameter_m": float(cfg.plate_physical.diameter_m),
+            "thickness_summary": f"uniform {cfg.plate_physical.thickness_m * 1e3:.2f} mm",
+            "density_kg_m3": float(cfg.plate_physical.density_kg_m3),
+            "youngs_modulus_pa": float(cfg.plate_physical.youngs_modulus_pa),
+            "poissons_ratio": float(cfg.plate_physical.poissons_ratio),
+            "shell_mass_kg": float(mass_kg),
+        }
+        norm = {
+            "modal_mass": "unit_modal_mass",
+            "output_gain": float(cfg.synthesis.output_gain),
+            "reference_impulse_scale": 1.0,
+            "default_contact_time_ms": float(cfg.strike_defaults.contact_time_ms_base),
+            "bell_radius_norm": 0.18,
+            "bow_radius_norm": 0.62,
+            "edge_radius_norm": 0.96,
+            "stick_hardness_scale": 1.0,
+            "bell_hardness_scale": 1.0,
+            "bell_level_trim_db": 0.0,
+        }
+        m_name, _ = export_mode_bank(
+            inst_id, disp, "metallic_plate", desc, bank, sr, prov, geom, norm, cfg.to_dict()
+        )
+        write_preset_json(inst_id, disp, "metallic_plate", desc, m_name, None, norm, prov)
 
-    # 2. CY3 Classic Ride, CY4 Natural Ride, CY5 Bright Ride, CY5 18" Medium Crash
+    # 2. All 7 CY3 / CY4 / CY5 Ride & Crash Shell Presets (Active Hammered + Unhammered Base!)
     presets = build_cy5_preset_library(CYMBAL_LAB_ROOT)
-    q_light = ComputeQualityConfig(tier="light", linear_mode_count=512, nonlinear_mode_count=0, oversample=2)
+    q_std = ComputeQualityConfig(tier="standard", linear_mode_count=512, nonlinear_mode_count=0, oversample=2)
+
+    cy4_review_note = (
+        "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. "
+        "Review alongside cy4_natural_ride before public MIT release."
+    )
 
     shell_exports = [
         (
@@ -261,6 +283,32 @@ def main() -> None:
             },
         ),
         (
+            "cy4_dark_jazz_ride",
+            "cy5_ride_dark_jazz",
+            "CY4 Dark Jazz 20\" Ride (512 Modes)",
+            "ride",
+            {
+                "origin_phase": "CY4 / CY5",
+                "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + 3D Fresnel near-field (darker HF roll-off) + heavier Virtual Hammering",
+                "calibration_basis": "Physical/damping variation building on CY4 scalar damping/Fresnel basis",
+                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+                "redistribution_note": cy4_review_note,
+            },
+        ),
+        (
+            "cy4_defined_ride",
+            "cy5_ride_defined",
+            "CY4 Defined 20\" Ride (512 Modes)",
+            "ride",
+            {
+                "origin_phase": "CY4 / CY5",
+                "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + closer 3D Fresnel mic + crisper stick definition + Virtual Hammering",
+                "calibration_basis": "Physical/damping variation building on CY4 scalar damping/Fresnel basis",
+                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+                "redistribution_note": cy4_review_note,
+            },
+        ),
+        (
             "cy5_bright_ride",
             "cy5_ride_bright",
             "CY5 Bright 20\" Ride (512 Modes)",
@@ -270,10 +318,20 @@ def main() -> None:
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM (thicker/steeper bell-bow) + 3D Fresnel + Virtual Hammering",
                 "calibration_basis": "Physical geometry variation building on CY4 scalar damping/Fresnel basis",
                 "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": (
-                    "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. "
-                    "Review alongside cy4_natural_ride before public MIT release."
-                ),
+                "redistribution_note": cy4_review_note,
+            },
+        ),
+        (
+            "cy5_crash_16_thin",
+            "cy5_crash_16_thin",
+            "CY5 16\" Thin Crash (512 Modes)",
+            "crash",
+            {
+                "origin_phase": "CY5",
+                "physical_model": "Axisymmetric Sanders-Koiter Shell FEM (16\" thin tapered crash profile) + 3D Fresnel + Virtual Hammering",
+                "calibration_basis": "Physical 16\" crash geometry building on CY4 scalar damping/Fresnel basis",
+                "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+                "redistribution_note": cy4_review_note,
             },
         ),
         (
@@ -286,60 +344,81 @@ def main() -> None:
                 "physical_model": "Axisymmetric Sanders-Koiter Shell FEM (18\" tapered crash profile) + 3D Fresnel + Virtual Hammering",
                 "calibration_basis": "Physical 18\" crash geometry building on CY4 scalar damping/Fresnel basis",
                 "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
-                "redistribution_note": (
-                    "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. "
-                    "Review alongside cy4_natural_ride before public MIT release."
-                ),
+                "redistribution_note": cy4_review_note,
             },
         ),
     ]
 
     for inst_id, spec_key, disp_name, fam, prov in shell_exports:
         spec = presets[spec_key]
-        art = compile_cymbal(spec, q_light, CYMBAL_LAB_ROOT, sample_rate=sr, build_nonlinear=False)
+        art = compile_cymbal(spec, q_std, CYMBAL_LAB_ROOT, sample_rate=sr, build_nonlinear=False)
         sh = spec.shell
         sz = spec.strike_zones
-        export_instrument(
-            instrument_id=inst_id,
-            display_name=disp_name,
-            family=fam,
-            description=spec.description,
-            bank=art.bank_active,
-            sample_rate=sr,
-            provenance=prov,
-            geometry_material={
-                "profile_type": sh.profile_type,
-                "diameter_m": float(sh.outer_diameter_m),
-                "thickness_summary": (
-                    f"bell {sh.thickness_bell_m * 1e3:.2f} mm -> "
-                    f"bow {sh.thickness_bow_m * 1e3:.2f} mm -> "
-                    f"edge {sh.thickness_edge_m * 1e3:.2f} mm"
-                ),
-                "density_kg_m3": float(sh.density_kg_m3),
-                "youngs_modulus_pa": float(sh.youngs_modulus_pa),
-                "poissons_ratio": float(sh.poissons_ratio),
-                "shell_mass_kg": round(float(art.shell_mass_kg), 4),
-            },
-            normalization={
-                "modal_mass": "unit_modal_mass",
-                "output_gain": float(spec.musical.output_gain),
-                "reference_impulse_scale": float(sz.reference_impulse_scale),
-                "default_contact_time_ms": float(sz.unidirectional_contact_time_ms),
-                "bell_radius_norm": float(sz.bell_radius_norm),
-                "bow_radius_norm": float(sz.bow_radius_norm),
-                "edge_radius_norm": float(sz.edge_radius_norm),
-                "stick_hardness_scale": float(sz.stick_hardness_scale),
-                "bell_hardness_scale": float(sz.bell_hardness_scale),
-                "bell_level_trim_db": float(spec.musical.bell_level_trim_db),
-            },
-            source_meta_blob={
-                "spec_name": spec.name,
-                "compile_stats": art.compile_stats,
-                "seed": spec.seed,
-            },
+        geom = {
+            "profile_type": sh.profile_type,
+            "diameter_m": float(sh.outer_diameter_m),
+            "thickness_summary": (
+                f"bell {sh.thickness_bell_m * 1e3:.2f} mm -> "
+                f"bow {sh.thickness_bow_m * 1e3:.2f} mm -> "
+                f"edge {sh.thickness_edge_m * 1e3:.2f} mm"
+            ),
+            "density_kg_m3": float(sh.density_kg_m3),
+            "youngs_modulus_pa": float(sh.youngs_modulus_pa),
+            "poissons_ratio": float(sh.poissons_ratio),
+            "shell_mass_kg": float(art.shell_mass_kg),
+        }
+        norm = {
+            "modal_mass": "unit_modal_mass",
+            "output_gain": float(spec.musical.output_gain),
+            "reference_impulse_scale": float(sz.reference_impulse_scale),
+            "default_contact_time_ms": float(sz.unidirectional_contact_time_ms),
+            "bell_radius_norm": float(sz.bell_radius_norm),
+            "bow_radius_norm": float(sz.bow_radius_norm),
+            "edge_radius_norm": float(sz.edge_radius_norm),
+            "stick_hardness_scale": float(sz.stick_hardness_scale),
+            "bell_hardness_scale": float(sz.bell_hardness_scale),
+            "bell_level_trim_db": float(spec.musical.bell_level_trim_db),
+        }
+        src_blob = {
+            "spec_name": spec.name,
+            "compile_stats": art.compile_stats,
+            "seed": spec.seed,
+        }
+
+        # Active (hammered) bank
+        m_active, _ = export_mode_bank(
+            inst_id, disp_name, fam, spec.description, art.bank_active, sr, prov, geom, norm, src_blob
         )
 
-    print("Done exporting all 6 CY6a mode banks.")
+        # Unhammered base bank for Minimal-Hertz tier
+        base_prov = dict(prov)
+        base_prov["physical_model"] = prov["physical_model"].replace(" + Virtual Hammering", " (unhammered base)")
+        m_base, _ = export_mode_bank(
+            f"{inst_id}_base",
+            f"{disp_name} [Minimal-Hertz Base]",
+            fam,
+            f"Unhammered axisymmetric base bank for {disp_name} (used by Minimal-Hertz quality tier).",
+            art.bank_base,
+            sr,
+            base_prov,
+            geom,
+            norm,
+            {**src_blob, "variant": "unhammered_base"},
+        )
+
+        write_preset_json(
+            inst_id,
+            disp_name,
+            fam,
+            spec.description,
+            m_active,
+            m_base,
+            norm,
+            prov,
+            hertz_stick=asdict(spec.hertz_stick),
+        )
+
+    print("Done exporting all 9 CY6b presets (16 CMYM v1 mode banks including Minimal-Hertz bases).")
 
 
 if __name__ == "__main__":

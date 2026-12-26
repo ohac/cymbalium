@@ -29,7 +29,7 @@
     "density_kg_m3": 8700.0,
     "youngs_modulus_pa": 85100000000.0,
     "poissons_ratio": 0.36,
-    "shell_mass_kg": 1.9397
+    "shell_mass_kg": 1.9396762299852213
   },
   "normalization": {
     "modal_mass": "unit_modal_mass",

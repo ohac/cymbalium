@@ -5,7 +5,7 @@
   "family": "ride",
   "description": "CY5 Bright Ride: physically shaped via thicker medium-heavy profile (2.4 kg), higher bow arch (28 mm), brighter crisp Hertz contact (15g / 1.5e8), and open high-frequency radiation (no EQ hack).",
   "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
-  "source_artifact_hash": "b6dd5bcd508c30f7de04b1f59f54ea5885e07edf3acdaf63e878ad81d0be09b8",
+  "source_artifact_hash": "44dc170af20658e4e370abac1d82c269007b19b6af8444d9e90792335591b506",
   "sample_rate_origin_hz": 48000,
   "mode_count": 512,
   "radial_grid_len": 256,
@@ -29,7 +29,7 @@
     "density_kg_m3": 8700.0,
     "youngs_modulus_pa": 85100000000.0,
     "poissons_ratio": 0.36,
-    "shell_mass_kg": 2.3535
+    "shell_mass_kg": 2.353492130482785
   },
   "normalization": {
     "modal_mass": "unit_modal_mass",

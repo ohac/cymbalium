@@ -1,0 +1,20 @@
+{
+  "preset": "medium",
+  "enabled": true,
+  "randomness": 0.65,
+  "excitation_noise": 0.40,
+  "strike_variation": 0.45,
+  "modal_drift": 0.45,
+  "modal_diffusion": 0.65,
+  "shimmer": 0.35,
+  "wash": 0.0,
+  "noise_color": "band_limited",
+  "noise_drive_mode": "energy_coupled",
+  "noise_band_gains": [0.12, 0.35, 1.0],
+  "noise_num_points": 3,
+  "drift_shared_fraction": 0.15,
+  "givens_mode": "standard_complex_state",
+  "instrument_seed": 101,
+  "performance_seed": 202,
+  "noise_seed": 303
+}

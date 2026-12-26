@@ -5,7 +5,7 @@
   "family": "crash",
   "description": "CY5 18\" Medium Crash: larger 18-inch shell (1.55->1.02->0.66 mm, ~1.35 kg) with fuller low-mid body, longer sustain, and broad high-frequency wash growth on hard edge strikes.",
   "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
-  "source_artifact_hash": "cba9a2b23fa6076f55a95e1878523a2132fd3313d028a9270adc639573b4d673",
+  "source_artifact_hash": "cfe2737cf9834295b5c5fc48c14f5a27b3214c0338430720dc9c21ed4d1eedf1",
   "sample_rate_origin_hz": 48000,
   "mode_count": 512,
   "radial_grid_len": 256,
@@ -29,7 +29,7 @@
     "density_kg_m3": 8700.0,
     "youngs_modulus_pa": 85100000000.0,
     "poissons_ratio": 0.36,
-    "shell_mass_kg": 1.271
+    "shell_mass_kg": 1.2709812344902887
   },
   "normalization": {
     "modal_mass": "unit_modal_mass",

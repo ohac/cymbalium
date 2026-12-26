@@ -1,12 +1,16 @@
-//! Minimal, strict RFC 8259 JSON parser for manifests, presets, and strike event files.
+//! Minimal, strict RFC 8259 JSON parser for manifests, presets, configs, and event files.
 //!
-//! Zero external crate dependencies, zero `unsafe`, bounded recursion depth.
+//! Zero external crate dependencies, zero `unsafe`, bounded input size, bounded recursion depth,
+//! strict duplicate-key rejection, and finite numeric validation.
 
 use std::collections::BTreeMap;
 
 use crate::error::{CymbaliumError, Result};
 
-const MAX_DEPTH: usize = 64;
+/// Maximum JSON nesting depth allowed before rejecting input.
+pub const MAX_DEPTH: usize = 64;
+/// Maximum JSON input length in bytes (16 MiB safety cap).
+pub const MAX_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed JSON value.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +54,11 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(x) if x.is_finite() && *x >= 0.0 && x.fract() == 0.0 => Some(*x as u64),
+            Self::Number(x)
+                if x.is_finite() && *x >= 0.0 && *x <= (u64::MAX as f64) && x.fract() == 0.0 =>
+            {
+                Some(*x as u64)
+            }
             _ => None,
         }
     }
@@ -97,10 +105,60 @@ impl JsonValue {
             )))
         }
     }
+
+    pub fn opt_f64(&self, key: &str) -> Result<Option<f64>> {
+        match self.get(key) {
+            None | Some(Self::Null) => Ok(None),
+            Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                CymbaliumError::Json(format!("field '{key}' must be a finite number"))
+            }),
+        }
+    }
+
+    pub fn opt_u64(&self, key: &str) -> Result<Option<u64>> {
+        match self.get(key) {
+            None | Some(Self::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                CymbaliumError::Json(format!("field '{key}' must be an unsigned integer"))
+            }),
+        }
+    }
+
+    pub fn opt_bool(&self, key: &str) -> Result<Option<bool>> {
+        match self.get(key) {
+            None | Some(Self::Null) => Ok(None),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| CymbaliumError::Json(format!("field '{key}' must be a boolean"))),
+        }
+    }
+
+    pub fn opt_str(&self, key: &str) -> Result<Option<&str>> {
+        match self.get(key) {
+            None | Some(Self::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| CymbaliumError::Json(format!("field '{key}' must be a string"))),
+        }
+    }
 }
 
-/// Parse a JSON document from a UTF-8 string.
+/// Parse a JSON document from a UTF-8 string with strict size, depth, and duplicate-key checks.
 pub fn parse_json(input: &str) -> Result<JsonValue> {
+    parse_json_with_max_bytes(input, MAX_JSON_INPUT_BYTES)
+}
+
+/// Parse a JSON document with a caller-specified maximum input size in bytes.
+pub fn parse_json_with_max_bytes(input: &str, max_bytes: usize) -> Result<JsonValue> {
+    if input.len() > max_bytes {
+        return Err(CymbaliumError::Json(format!(
+            "JSON input size {} bytes exceeds safety limit {} bytes",
+            input.len(),
+            max_bytes
+        )));
+    }
     let mut parser = Parser::new(input);
     let val = parser.parse_value(0)?;
     parser.skip_ws();
@@ -200,6 +258,11 @@ impl<'a> Parser<'a> {
                 )));
             }
             let key = self.parse_string()?;
+            if map.contains_key(&key) {
+                return Err(CymbaliumError::Json(format!(
+                    "duplicate object key '{key}'"
+                )));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(CymbaliumError::Json(format!(
@@ -321,7 +384,6 @@ impl<'a> Parser<'a> {
                     self.pos
                 )));
             } else {
-                // Copy UTF-8 character safely from validated &str
                 let rest = &self.src[self.pos..];
                 let ch = rest
                     .chars()
@@ -414,5 +476,44 @@ mod tests {
         let arr = v.get("b").unwrap().as_array().unwrap();
         assert_eq!(arr[0], JsonValue::Bool(true));
         assert_eq!(arr[3].as_str().unwrap(), "日本語\nA");
+    }
+
+    #[test]
+    fn rejects_duplicate_object_keys() {
+        let err = parse_json(r#"{"a": 1, "b": 2, "a": 3}"#).unwrap_err();
+        assert!(err.to_string().contains("duplicate object key 'a'"));
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let deep = format!("{}{}", "[".repeat(MAX_DEPTH + 2), "]".repeat(MAX_DEPTH + 2));
+        let err = parse_json(&deep).unwrap_err();
+        assert!(err.to_string().contains("depth"));
+    }
+
+    #[test]
+    fn rejects_oversized_input() {
+        let err = parse_json_with_max_bytes("{\"a\":1}", 4).unwrap_err();
+        assert!(err.to_string().contains("exceeds safety limit"));
+    }
+
+    #[test]
+    fn rejects_invalid_and_non_finite_numbers() {
+        for bad in &[
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e999",
+            "-1e999",
+            "01",
+            "1.",
+            "1e+",
+            ".5",
+        ] {
+            assert!(
+                parse_json(bad).is_err(),
+                "expected error for invalid number '{bad}'"
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@
   "family": "ride",
   "description": "CY3 Classic Ride (compatibility preset): preserves CY3's bright, crisp ride timbre (Rayleigh unbaffled radiation, mount-energy damping, 11g crisp Hertz contact, 28-dimple hammering).",
   "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
-  "source_artifact_hash": "aabff5963976a49c1def3c6f4f6fe17b1b2414ceb26fee35688f6c30089fc2e4",
+  "source_artifact_hash": "3be5e418a281efabf4ba5f064df798e80fd8fab214a03bdb0b2d176491e898e5",
   "sample_rate_origin_hz": 48000,
   "mode_count": 512,
   "radial_grid_len": 256,
@@ -29,7 +29,7 @@
     "density_kg_m3": 8700.0,
     "youngs_modulus_pa": 85100000000.0,
     "poissons_ratio": 0.36,
-    "shell_mass_kg": 1.8397
+    "shell_mass_kg": 1.839652319930713
   },
   "normalization": {
     "modal_mass": "unit_modal_mass",

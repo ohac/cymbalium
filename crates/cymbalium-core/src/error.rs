@@ -14,6 +14,8 @@ pub enum CymbaliumError {
     InvalidModeData(String),
     /// Invalid synthesis parameter (e.g. non-finite value, out-of-range sample rate or strike).
     InvalidParameter(String),
+    /// Requested feature is outside the currently implemented phase and explicitly rejected.
+    UnsupportedFeature(String),
 }
 
 impl fmt::Display for CymbaliumError {
@@ -23,6 +25,7 @@ impl fmt::Display for CymbaliumError {
             Self::Json(msg) => write!(f, "JSON error: {msg}"),
             Self::InvalidModeData(msg) => write!(f, "Invalid mode data: {msg}"),
             Self::InvalidParameter(msg) => write!(f, "Invalid parameter: {msg}"),
+            Self::UnsupportedFeature(msg) => write!(f, "Unsupported feature: {msg}"),
         }
     }
 }

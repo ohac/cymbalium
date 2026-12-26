@@ -208,11 +208,15 @@ pub fn parse_events_json(input: &str) -> Result<EventSequenceFile> {
     let (duration_s, adapt_zones, arr) = match &val {
         JsonValue::Array(items) => (None, false, items.as_slice()),
         JsonValue::Object(_) => {
-            let dur = val.get("duration_s").and_then(JsonValue::as_f64);
-            let adapt = val
-                .get("adapt_zones")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
+            let dur = val.opt_f64("duration_s")?;
+            if let Some(d) = dur {
+                if d < 0.0 {
+                    return Err(CymbaliumError::InvalidParameter(format!(
+                        "duration_s must be >= 0, got {d}"
+                    )));
+                }
+            }
+            let adapt = val.opt_bool("adapt_zones")?.unwrap_or(false);
             let items = val
                 .get("events")
                 .and_then(JsonValue::as_array)
@@ -228,33 +232,35 @@ pub fn parse_events_json(input: &str) -> Result<EventSequenceFile> {
 
     let mut events = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
+        if item.as_object().is_none() {
+            return Err(CymbaliumError::Json(format!(
+                "events[{i}] must be a JSON object"
+            )));
+        }
         let time_s = item
             .req_f64("time_s")
             .map_err(|_| CymbaliumError::Json(format!("events[{i}] missing valid 'time_s'")))?;
-        let zone = item
-            .get("zone")
-            .or_else(|| item.get("position_name"))
-            .and_then(JsonValue::as_str)
-            .map(ToOwned::to_owned);
-        let radius_norm = match item.get("radius_norm").and_then(JsonValue::as_f64) {
+        let zone = match item.opt_str("zone")? {
+            Some(z) => Some(z.to_owned()),
+            None => item.opt_str("position_name")?.map(ToOwned::to_owned),
+        };
+        if let Some(z) = &zone {
+            if zone_default_radius(z).is_none() {
+                return Err(CymbaliumError::InvalidParameter(format!(
+                    "events[{i}] has unknown zone '{z}' (expected 'bell', 'bow', or 'edge')"
+                )));
+            }
+        }
+        let radius_norm = match item.opt_f64("radius_norm")? {
             Some(r) => r,
             None => zone
                 .as_deref()
                 .and_then(zone_default_radius)
                 .unwrap_or(0.62),
         };
-        let angle_rad = item
-            .get("angle_rad")
-            .and_then(JsonValue::as_f64)
-            .unwrap_or(0.0);
-        let velocity = item
-            .get("velocity")
-            .and_then(JsonValue::as_f64)
-            .unwrap_or(0.70);
-        let stick_hardness = item
-            .get("stick_hardness")
-            .and_then(JsonValue::as_f64)
-            .unwrap_or(0.65);
+        let angle_rad = item.opt_f64("angle_rad")?.unwrap_or(0.0);
+        let velocity = item.opt_f64("velocity")?.unwrap_or(0.70);
+        let stick_hardness = item.opt_f64("stick_hardness")?.unwrap_or(0.65);
 
         events.push(StrikeEvent::new(
             time_s,
@@ -271,4 +277,27 @@ pub fn parse_events_json(input: &str) -> Result<EventSequenceFile> {
         adapt_zones,
         events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_event_files_and_out_of_range_values() {
+        // Negative time
+        assert!(parse_events_json(r#"[{"time_s": -0.1, "velocity": 0.5}]"#).is_err());
+        // Velocity > 1.0
+        assert!(parse_events_json(r#"[{"time_s": 0.1, "velocity": 1.5}]"#).is_err());
+        // Wrong type for velocity
+        assert!(parse_events_json(r#"[{"time_s": 0.1, "velocity": "loud"}]"#).is_err());
+        // Radius out of [0, 1]
+        assert!(parse_events_json(r#"[{"time_s": 0.1, "radius_norm": 1.2}]"#).is_err());
+        // Unknown zone
+        assert!(parse_events_json(r#"[{"time_s": 0.1, "zone": "china"}]"#).is_err());
+        // Negative duration_s
+        assert!(parse_events_json(r#"{"duration_s": -1.0, "events": []}"#).is_err());
+        // Duplicate key in event object
+        assert!(parse_events_json(r#"[{"time_s": 0.1, "time_s": 0.2}]"#).is_err());
+    }
 }

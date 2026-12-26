@@ -1,0 +1,8 @@
+{
+  "description": "Single soft edge crash strike (CY5.5 K03 velocity-responsive wash test)",
+  "duration_s": 4.0,
+  "adapt_zones": true,
+  "events": [
+    { "time_s": 0.02, "zone": "edge", "radius_norm": 0.93, "angle_rad": 0.0, "velocity": 0.32, "stick_hardness": 0.65 }
+  ]
+}

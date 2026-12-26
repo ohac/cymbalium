@@ -1,0 +1,46 @@
+{
+  "format_version": "cymbalium-modebank-v1",
+  "instrument_id": "cy4_defined_ride_base",
+  "display_name": "CY4 Defined 20\" Ride (512 Modes) [Minimal-Hertz Base]",
+  "family": "ride",
+  "description": "Unhammered axisymmetric base bank for CY4 Defined 20\" Ride (512 Modes) (used by Minimal-Hertz quality tier).",
+  "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
+  "source_artifact_hash": "13cae510fee14edeb508278b7c41753eabc9743956f35a6fc86581a8480abb5e",
+  "sample_rate_origin_hz": 48000,
+  "mode_count": 512,
+  "radial_grid_len": 256,
+  "mixing_block_count": 0,
+  "binary_file": "cy4_defined_ride_base.cmym.bin",
+  "binary_endianness": "little",
+  "binary_float_type": "f64",
+  "binary_byte_length": 1075736,
+  "binary_sha256": "230e15444307b67adebd154bc339ccc64f0f6919ed9db2ebe16999b78d290f82",
+  "provenance": {
+    "origin_phase": "CY4 / CY5",
+    "physical_model": "Axisymmetric Sanders-Koiter Shell FEM + closer 3D Fresnel mic + crisper stick definition (unhammered base)",
+    "calibration_basis": "Physical/damping variation building on CY4 scalar damping/Fresnel basis",
+    "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+    "redistribution_note": "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. Review alongside cy4_natural_ride before public MIT release."
+  },
+  "geometry_material": {
+    "profile_type": "variable_thickness_shell",
+    "diameter_m": 0.508,
+    "thickness_summary": "bell 2.00 mm -> bow 1.25 mm -> edge 0.72 mm",
+    "density_kg_m3": 8700.0,
+    "youngs_modulus_pa": 85100000000.0,
+    "poissons_ratio": 0.36,
+    "shell_mass_kg": 1.839652319930713
+  },
+  "normalization": {
+    "modal_mass": "unit_modal_mass",
+    "output_gain": 7.0,
+    "reference_impulse_scale": 0.115,
+    "default_contact_time_ms": 0.22,
+    "bell_radius_norm": 0.19,
+    "bow_radius_norm": 0.58,
+    "edge_radius_norm": 0.94,
+    "stick_hardness_scale": 1.18,
+    "bell_hardness_scale": 1.08,
+    "bell_level_trim_db": 0.0
+  }
+}

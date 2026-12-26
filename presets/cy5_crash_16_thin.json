@@ -1,0 +1,22 @@
+{
+  "schema": "cymbalium-preset-v1",
+  "preset_id": "cy5_crash_16_thin",
+  "display_name": "CY5 16\" Thin Crash (512 Modes)",
+  "family": "crash",
+  "description": "CY5 16\" Thin Crash: thin tapered shell (1.30->0.84->0.54 mm, ~0.9 kg) with shallow bow curvature for fast explosive attack, strong von Karman nonlinear energy cascade to HF shimmer, and quick decay.",
+  "mode_manifest": "../assets/modes/cy5_crash_16_thin.cmym.json",
+  "output_gain": 3.2,
+  "default_contact_time_ms": 0.22,
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+  "base_mode_manifest": "../assets/modes/cy5_crash_16_thin_base.cmym.json",
+  "hertz_stick": {
+    "stick_mass_kg": 0.022,
+    "contact_stiffness_base": 85000000.0,
+    "restitution_coeff": 0.58,
+    "max_impact_velocity_m_s": 6.8,
+    "velocity_exponent": 1.15,
+    "substeps": 4,
+    "max_contact_window_ms": 8.0,
+    "clearance_m": 0.00025
+  }
+}
