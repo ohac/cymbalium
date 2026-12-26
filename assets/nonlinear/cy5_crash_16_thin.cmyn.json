@@ -1,0 +1,28 @@
+{
+  "format_version": "cymbalium-nonlinear-v1",
+  "instrument_id": "cy5_crash_16_thin",
+  "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
+  "source_artifact_hash": "2930b591ae5be05f78a498d255d4b1734792d97dbad2903d492ee364058cf905",
+  "n_coupled": 48,
+  "strain_rank": 20,
+  "oversample": 2,
+  "relaxation_factor": 0.85,
+  "include_quadratic": true,
+  "include_cubic": true,
+  "physical_impulse_scale": 0.12,
+  "sav_shift_c0": 25.0,
+  "exact_damped_prewarp": true,
+  "svd_strain_energy_captured": 0.8989421531229336,
+  "binary_file": "cy5_crash_16_thin.cmyn.bin",
+  "binary_endianness": "little",
+  "binary_float_type": "f64",
+  "binary_byte_length": 376536,
+  "binary_sha256": "49cc3f5befcf24640f156fc9da5f05c0367f8f63f47decc8c40fe23104da334a",
+  "provenance": {
+    "origin_phase": "CY5",
+    "physical_model": "Rank-20 SVD von Karman + Sanders-Koiter membrane strain coupling (48 coupled modes)",
+    "calibration_basis": "Physical 16\" crash geometry building on CY4 scalar damping/Fresnel basis",
+    "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+    "redistribution_note": "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. Review alongside cy4_natural_ride before public MIT release."
+  }
+}

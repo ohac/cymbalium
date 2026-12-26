@@ -258,6 +258,317 @@ pub fn butter_bandpass_sos(
     Ok(SosFilter::new(sections))
 }
 
+/// Design a digital Butterworth high-pass filter of order `order` (`1..=8`) via exact
+/// pre-warped bilinear transform, matching `scipy.signal.butter(order, fc/nyq, btype='highpass', output='sos')`.
+pub fn butter_highpass_sos(order: usize, cutoff_hz: f64, sample_rate: f64) -> Result<SosFilter> {
+    if order == 0 || order > 8 {
+        return Err(CymbaliumError::InvalidParameter(format!(
+            "butterworth order must be in 1..=8, got {order}"
+        )));
+    }
+    let nyq = 0.5 * sample_rate;
+    if !cutoff_hz.is_finite() || !sample_rate.is_finite() || cutoff_hz <= 0.0 || cutoff_hz >= nyq {
+        return Err(CymbaliumError::InvalidParameter(format!(
+            "invalid highpass cutoff {cutoff_hz} Hz for sr={sample_rate}"
+        )));
+    }
+
+    let wc = 2.0 * (PI * cutoff_hz / sample_rate).tan();
+    let two = C64::new(2.0, 0.0);
+
+    // Analog highpass poles: s_k = wc / p_k where p_k are unit-circle LHP Butterworth poles.
+    // Since |p_k| == 1, 1/p_k = conj(p_k), so s_k = wc * p_k!
+    let mut z_poles: Vec<C64> = Vec::with_capacity(order);
+    let mut denom_prod = C64::new(1.0, 0.0);
+    for k in 0..order {
+        let theta = ((2 * k + 1) as f64) * PI / ((2 * order) as f64);
+        let sk = C64::new(-wc * theta.sin(), wc * theta.cos());
+        let two_minus_s = two.sub(sk);
+        denom_prod = denom_prod.mul(two_minus_s);
+        z_poles.push(two.add(sk).div(two_minus_s));
+    }
+    // H(s) = s^N / prod(s - s_k) -> H(z) = (2^N / prod(2 - s_k)) * (z - 1)^N / prod(z - z_k)
+    let k_digital = 2.0_f64.powi(order as i32) / denom_prod.re;
+
+    let mut used = vec![false; order];
+    let mut sections = Vec::with_capacity(order.div_ceil(2));
+
+    for i in 0..order {
+        if used[i] {
+            continue;
+        }
+        let p1 = z_poles[i];
+        used[i] = true;
+        if p1.im.abs() < 1e-12 {
+            // Single real pole -> 1st-order section with numerator (1 - z^-1)
+            let g = if sections.is_empty() { k_digital } else { 1.0 };
+            sections.push(BiquadSection::new(g, -g, 0.0, -p1.re, 0.0));
+        } else {
+            let mut best_j = None;
+            let mut best_dist = f64::INFINITY;
+            for j in (i + 1)..order {
+                if used[j] {
+                    continue;
+                }
+                let target = C64::new(p1.re, -p1.im);
+                let dist = z_poles[j].sub(target).norm_sq();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_j = Some(j);
+                }
+            }
+            let j = best_j.ok_or_else(|| {
+                CymbaliumError::InvalidParameter("failed to pair Butterworth highpass poles".into())
+            })?;
+            used[j] = true;
+            let p2 = z_poles[j];
+            let a1 = -(p1.re + p2.re);
+            let a2 = p1.mul(p2).re;
+            // Numerator: (1 - z^-1)^2 = 1 - 2*z^-1 + z^-2
+            let g = if sections.is_empty() { k_digital } else { 1.0 };
+            sections.push(BiquadSection::new(g, -2.0 * g, g, a1, a2));
+        }
+    }
+
+    Ok(SosFilter::new(sections))
+}
+
+/// Design a digital Butterworth low-pass filter of order `order` (`1..=8`) via exact
+/// pre-warped bilinear transform.
+pub fn butter_lowpass_sos(order: usize, cutoff_hz: f64, sample_rate: f64) -> Result<SosFilter> {
+    if order == 0 || order > 8 {
+        return Err(CymbaliumError::InvalidParameter(format!(
+            "butterworth order must be in 1..=8, got {order}"
+        )));
+    }
+    let nyq = 0.5 * sample_rate;
+    if !cutoff_hz.is_finite() || !sample_rate.is_finite() || cutoff_hz <= 0.0 || cutoff_hz >= nyq {
+        return Err(CymbaliumError::InvalidParameter(format!(
+            "invalid lowpass cutoff {cutoff_hz} Hz for sr={sample_rate}"
+        )));
+    }
+
+    let wc = 2.0 * (PI * cutoff_hz / sample_rate).tan();
+    let two = C64::new(2.0, 0.0);
+
+    let mut z_poles: Vec<C64> = Vec::with_capacity(order);
+    let mut denom_prod = C64::new(1.0, 0.0);
+    for k in 0..order {
+        let theta = ((2 * k + 1) as f64) * PI / ((2 * order) as f64);
+        let sk = C64::new(-wc * theta.sin(), wc * theta.cos());
+        let two_minus_s = two.sub(sk);
+        denom_prod = denom_prod.mul(two_minus_s);
+        z_poles.push(two.add(sk).div(two_minus_s));
+    }
+    // H(s) = wc^N / prod(s - s_k) -> H(z) = (wc^N / prod(2 - s_k)) * (z + 1)^N / prod(z - z_k)
+    let k_digital = wc.powi(order as i32) / denom_prod.re;
+
+    let mut used = vec![false; order];
+    let mut sections = Vec::with_capacity(order.div_ceil(2));
+
+    for i in 0..order {
+        if used[i] {
+            continue;
+        }
+        let p1 = z_poles[i];
+        used[i] = true;
+        if p1.im.abs() < 1e-12 {
+            let g = if sections.is_empty() { k_digital } else { 1.0 };
+            sections.push(BiquadSection::new(g, g, 0.0, -p1.re, 0.0));
+        } else {
+            let mut best_j = None;
+            let mut best_dist = f64::INFINITY;
+            for j in (i + 1)..order {
+                if used[j] {
+                    continue;
+                }
+                let target = C64::new(p1.re, -p1.im);
+                let dist = z_poles[j].sub(target).norm_sq();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_j = Some(j);
+                }
+            }
+            let j = best_j.ok_or_else(|| {
+                CymbaliumError::InvalidParameter("failed to pair Butterworth lowpass poles".into())
+            })?;
+            used[j] = true;
+            let p2 = z_poles[j];
+            let a1 = -(p1.re + p2.re);
+            let a2 = p1.mul(p2).re;
+            let g = if sections.is_empty() { k_digital } else { 1.0 };
+            sections.push(BiquadSection::new(g, 2.0 * g, g, a1, a2));
+        }
+    }
+
+    Ok(SosFilter::new(sections))
+}
+
+/// Modified Bessel function of the first kind `I_0(x)` for Kaiser window design.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0_f64;
+    let mut term = 1.0_f64;
+    let half_x = 0.5 * x;
+    for k in 1..=25 {
+        let r = half_x / (k as f64);
+        term *= r * r;
+        sum += term;
+        if term < 1e-16 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Streaming anti-aliased integer decimator (`factor = 1, 2, 4, ...`) using a
+/// Kaiser-windowed sinc FIR low-pass filter (`beta = 7.0`, > 72 dB stopband rejection).
+///
+/// Strictly block-size invariant: pushing `factor` oversampled inputs returns 1 output sample.
+#[derive(Debug, Clone)]
+pub struct StreamingDecimator {
+    factor: usize,
+    taps: Vec<f64>,
+    ring: Vec<f64>,
+    head: usize,
+}
+
+impl StreamingDecimator {
+    pub fn new(factor: usize) -> Result<Self> {
+        if !(1..=8).contains(&factor) {
+            return Err(CymbaliumError::InvalidParameter(format!(
+                "decimation factor must be in 1..=8, got {factor}"
+            )));
+        }
+        if factor == 1 {
+            return Ok(Self {
+                factor: 1,
+                taps: vec![1.0],
+                ring: vec![0.0],
+                head: 0,
+            });
+        }
+        let half_len = 12 * factor;
+        let n_taps = 2 * half_len + 1;
+        let fc = 0.45 / (factor as f64); // cycles per oversampled sample (< 0.5/factor)
+        let beta = 7.0_f64;
+        let inv_i0 = 1.0 / bessel_i0(beta);
+
+        let mut taps = Vec::with_capacity(n_taps);
+        let mut sum = 0.0_f64;
+        for i in 0..n_taps {
+            let m = (i as f64) - (half_len as f64);
+            let sinc = if m.abs() < 1e-12 {
+                2.0 * fc
+            } else {
+                (2.0 * PI * fc * m).sin() / (PI * m)
+            };
+            let u = m / (half_len as f64);
+            let w = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) * inv_i0;
+            let h = sinc * w;
+            taps.push(h);
+            sum += h;
+        }
+        for h in &mut taps {
+            *h /= sum;
+        }
+        Ok(Self {
+            factor,
+            ring: vec![0.0; n_taps],
+            taps,
+            head: 0,
+        })
+    }
+
+    pub fn factor(&self) -> usize {
+        self.factor
+    }
+
+    pub fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.head = 0;
+    }
+
+    /// Push one oversampled sample into the delay line.
+    #[inline]
+    pub fn push(&mut self, x: f64) {
+        self.ring[self.head] = x;
+        self.head = (self.head + 1) % self.ring.len();
+    }
+
+    /// Push `factor` oversampled samples and compute the single anti-aliased output sample.
+    #[inline]
+    pub fn decimate_step(&mut self, oversampled: &[f64]) -> f64 {
+        if self.factor == 1 {
+            return oversampled[0];
+        }
+        for &x in oversampled.iter().take(self.factor) {
+            self.push(x);
+        }
+        let n = self.taps.len();
+        let mut acc = 0.0_f64;
+        let mut idx = if self.head == 0 { n - 1 } else { self.head - 1 };
+        for &h in &self.taps {
+            acc += h * self.ring[idx];
+            idx = if idx == 0 { n - 1 } else { idx - 1 };
+        }
+        acc
+    }
+}
+
+/// Offline Kaiser-windowed sinc resampler from `src_sr` to `dst_sr` (zero external deps).
+pub fn resample_sinc_mono(samples: &[f64], src_sr: u32, dst_sr: u32) -> Result<Vec<f64>> {
+    if src_sr == 0 || dst_sr == 0 {
+        return Err(CymbaliumError::InvalidParameter(
+            "sample rates must be > 0 for resampling".into(),
+        ));
+    }
+    if samples.is_empty() || src_sr == dst_sr {
+        return Ok(samples.to_vec());
+    }
+    let ratio = (dst_sr as f64) / (src_sr as f64);
+    let out_len = ((samples.len() as f64) * ratio).round_ties_even().max(1.0) as usize;
+    let cutoff = ratio.min(1.0) * 0.94;
+    let half_width = 16usize;
+    let beta = 6.5_f64;
+    let inv_i0 = 1.0 / bessel_i0(beta);
+    let src_len = samples.len() as isize;
+
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = (i as f64) / ratio;
+        let center = src_pos.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        for k in -(half_width as isize)..=(half_width as isize) {
+            let idx = center + k;
+            if idx < 0 || idx >= src_len {
+                continue;
+            }
+            let d = src_pos - (idx as f64);
+            let u = d / (half_width as f64);
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            let arg = PI * cutoff * d;
+            let sinc = if arg.abs() < 1e-12 {
+                cutoff
+            } else {
+                cutoff * arg.sin() / arg
+            };
+            let win = bessel_i0(beta * (1.0 - u * u).sqrt()) * inv_i0;
+            let coeff = sinc * win;
+            acc += samples[idx as usize] * coeff;
+            w_sum += coeff;
+        }
+        out.push(if w_sum.abs() > 1e-12 {
+            acc / w_sum
+        } else {
+            0.0
+        });
+    }
+    Ok(out)
+}
+
 /// 3-pole Paul Kellet pink-noise IIR filter matching `cymbal_lab.stochastic._generate_colored_noise`.
 #[derive(Debug, Clone)]
 pub struct PinkIirFilter {

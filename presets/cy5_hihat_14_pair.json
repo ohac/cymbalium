@@ -1,0 +1,42 @@
+{
+  "schema": "cymbalium-hihat-preset-v1",
+  "preset_id": "cy5_hihat_14_pair",
+  "display_name": "CY5/CY5.5 14\" Dual-Shell Hi-Hat (2x256 Modes)",
+  "family": "hihat",
+  "description": "14-inch Dual-Shell Hi-Hat (thinner Top + heavier Bottom) with 6-point unilateral Hertz rim collisions, pedal gap trajectory, improved CY5.5 progressive Pedal Chick (legacy compatible at 0.0), Open Shimmer, Choke, and Brush-on-Hi-Hat support.",
+  "top_mode_manifest": "../assets/modes/cy5_hihat_14_top.cmym.json",
+  "bottom_mode_manifest": "../assets/modes/cy5_hihat_14_bottom.cmym.json",
+  "hihat_params": {
+    "name": "cy5_hihat_14_pair",
+    "description": "CY5 14\" Dual-Shell Hi-Hat (thinner Top + heavier Bottom) with 6-point unilateral Hertz rim collision, pedal opening trajectory, sizzle/buzz, pedal chick, and choke.",
+    "diameter_m": 0.3556,
+    "mode_count_per_plate": 256,
+    "oversample": 2,
+    "num_rim_points": 6,
+    "rim_radius_norm": 0.96,
+    "rim_tilt_mm": 0.14,
+    "rim_stiffness_k_hh": 35000000.0,
+    "rim_damping_coeff": 0.08,
+    "closed_extra_damping_1_s": 42.0,
+    "closed_gap_scale_mm": 0.35,
+    "air_cavity_damping_1_s": 4.5,
+    "air_cavity_gap_mm": 2.0,
+    "pedal_chick_coupling": 0.45,
+    "hertz_stick": {
+      "stick_mass_kg": 0.017,
+      "contact_stiffness_base": 110000000.0,
+      "restitution_coeff": 0.62,
+      "max_impact_velocity_m_s": 5.2,
+      "velocity_exponent": 1.18,
+      "substeps": 2,
+      "max_contact_window_ms": 6.0,
+      "clearance_m": 0.0002
+    },
+    "top_radiation_gain": 1.0,
+    "bottom_radiation_gain": 0.72,
+    "output_gain": 5.5,
+    "default_pedal_chick_character": 1.0,
+    "default_open_shimmer": 0.0
+  },
+  "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT"
+}

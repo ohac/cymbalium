@@ -1,0 +1,18 @@
+{
+  "description": "CY6c Improved CY5.5 Pedal Chick sequence (2 foot closures from 14 mm open to 0 mm closed).",
+  "duration_s": 2.4,
+  "pedal_chick_character": 1.0,
+  "open_shimmer": 0.0,
+  "chick_seed": 5504,
+  "pedal": [
+    {"time_s": 0.0, "gap_mm": 14.0},
+    {"time_s": 0.12, "gap_mm": 14.0},
+    {"time_s": 0.155, "gap_mm": 0.0},
+    {"time_s": 0.85, "gap_mm": 0.0},
+    {"time_s": 1.05, "gap_mm": 14.0},
+    {"time_s": 1.15, "gap_mm": 14.0},
+    {"time_s": 1.182, "gap_mm": 0.0},
+    {"time_s": 2.4, "gap_mm": 0.0}
+  ],
+  "events": []
+}

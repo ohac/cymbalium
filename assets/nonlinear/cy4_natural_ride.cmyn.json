@@ -1,0 +1,28 @@
+{
+  "format_version": "cymbalium-nonlinear-v1",
+  "instrument_id": "cy4_natural_ride",
+  "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
+  "source_artifact_hash": "c3a2864c5176cf07cb7eb1c64f61a9a72f6b34928022177bacb054bf49929510",
+  "n_coupled": 48,
+  "strain_rank": 20,
+  "oversample": 2,
+  "relaxation_factor": 0.85,
+  "include_quadratic": true,
+  "include_cubic": true,
+  "physical_impulse_scale": 0.115,
+  "sav_shift_c0": 10.0,
+  "exact_damped_prewarp": true,
+  "svd_strain_energy_captured": 0.8869021325942777,
+  "binary_file": "cy4_natural_ride.cmyn.bin",
+  "binary_endianness": "little",
+  "binary_float_type": "f64",
+  "binary_byte_length": 376536,
+  "binary_sha256": "67cd253f82935aded6570a2bc03af15fff084fc7e98e30fec520f2104d14548e",
+  "provenance": {
+    "origin_phase": "CY4 / CY5",
+    "physical_model": "Rank-20 SVD von Karman + Sanders-Koiter membrane strain coupling (48 coupled modes)",
+    "calibration_basis": "Scalar damping & Fresnel mic geometry fitted against DRSKit (CC BY-NC 3.0) & AVL Drumkits (GPL) analysis",
+    "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+    "redistribution_note": "Contains NO audio samples or spectra from external recordings, only ~10 fitted scalar physical parameters. Review commercial/MIT status before public GitHub release (or re-calibrate from CC0/original recordings)."
+  }
+}

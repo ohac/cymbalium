@@ -1,0 +1,35 @@
+{
+  "description": "CY6c 8th/16th Dual-Shell Hi-Hat groove with closed, half-open, open accents, and improved CY5.5 Pedal Chick.",
+  "duration_s": 5.2,
+  "pedal_chick_character": 1.0,
+  "open_shimmer": 0.32,
+  "chick_seed": 5506,
+  "pedal": [
+    {"time_s": 0.0, "gap_mm": 0.0},
+    {"time_s": 0.72, "gap_mm": 0.0},
+    {"time_s": 0.76, "gap_mm": 1.2},
+    {"time_s": 1.18, "gap_mm": 1.2},
+    {"time_s": 1.22, "gap_mm": 0.0},
+    {"time_s": 2.18, "gap_mm": 0.0},
+    {"time_s": 2.24, "gap_mm": 12.0},
+    {"time_s": 2.68, "gap_mm": 12.0},
+    {"time_s": 2.72, "gap_mm": 0.0},
+    {"time_s": 5.2, "gap_mm": 0.0}
+  ],
+  "events": [
+    {"time_s": 0.02, "zone": "bow", "velocity": 0.78, "stick_hardness": 0.65, "angle_rad": 0.0},
+    {"time_s": 0.27, "zone": "bow", "velocity": 0.45, "stick_hardness": 0.62, "angle_rad": 0.15},
+    {"time_s": 0.52, "zone": "edge", "velocity": 0.80, "stick_hardness": 0.65, "angle_rad": 0.30},
+    {"time_s": 0.77, "zone": "edge", "velocity": 0.76, "stick_hardness": 0.65, "angle_rad": 0.10},
+    {"time_s": 1.02, "zone": "bow", "velocity": 0.55, "stick_hardness": 0.62, "angle_rad": 0.25},
+    {"time_s": 1.27, "zone": "bow", "velocity": 0.75, "stick_hardness": 0.65, "angle_rad": 0.05},
+    {"time_s": 1.52, "zone": "bow", "velocity": 0.42, "stick_hardness": 0.60, "angle_rad": 0.20},
+    {"time_s": 1.645, "zone": "bow", "velocity": 0.38, "stick_hardness": 0.60, "angle_rad": 0.32},
+    {"time_s": 1.77, "zone": "edge", "velocity": 0.82, "stick_hardness": 0.66, "angle_rad": 0.12},
+    {"time_s": 2.02, "zone": "bow", "velocity": 0.48, "stick_hardness": 0.62, "angle_rad": 0.28},
+    {"time_s": 2.27, "zone": "edge", "velocity": 0.88, "stick_hardness": 0.68, "angle_rad": 0.0},
+    {"time_s": 2.77, "zone": "bow", "velocity": 0.72, "stick_hardness": 0.64, "angle_rad": 0.15},
+    {"time_s": 3.02, "zone": "bow", "velocity": 0.46, "stick_hardness": 0.60, "angle_rad": 0.22},
+    {"time_s": 3.27, "zone": "edge", "velocity": 0.80, "stick_hardness": 0.65, "angle_rad": 0.08}
+  ]
+}

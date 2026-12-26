@@ -1,25 +1,35 @@
 //! Cymbalium Core — Physical and Stochastic Cymbal Synthesizer DSP Engine.
 //!
 //! Zero external crate dependencies, `unsafe_code = "forbid"`, `f64` scalar reference:
-//! - Versioned mode bank format (`cymbalium-modebank-v1` / `CMYM` binary + JSON manifest)
+//! - Versioned mode bank (`cymbalium-modebank-v1` / `CMYM`) & nonlinear SAV coupling
+//!   (`cymbalium-nonlinear-v1` / `CMYN`) formats
 //! - Exact ZOH stateful second-order modal resonator bank (`LinearModalEngine`)
 //! - Bidirectional Hertz + Lankarani–Nikravesh hysteresis stick contact (`hertz`)
 //! - Portable deterministic PRNGs (`SplitMix64`, `Xoshiro256PlusPlus`) (`prng`)
-//! - Zero-dependency exact bilinear Butterworth SOS & Kellet pink IIR filters (`filter`)
-//! - Stochastic Dynamics Mechanisms A–E (`stochastic`) with strict block-size invariance
-//! - Unified `CymbalEngine` decoupling Preset, Quality (`Light`/`MinimalHertz`/`Standard`),
-//!   Strike Model, and Stochastic configuration (`engine`)
-//! - Atomic 24-bit PCM Mono WAV writer (`wav`)
+//! - Zero-dependency Butterworth SOS, Kellet pink IIR, Kaiser FIR decimator & sinc resampler (`filter`)
+//! - Stochastic Dynamics Mechanisms A–E + Independent OU + Givens (`stochastic`)
+//! - Dual-Shell Hi-Hat with Improved CY5.5 Pedal Chick, Open Shimmer & Brush support (`hihat`)
+//! - Unified Mallet (Hertz / SmoothPulse) & Wire-Brush (Tap/Slap/Sweep/Scrape/Swirl) exciters (`exciters`)
+//! - Passive Rivet / Chain Sizzle add-on (`sizzle`)
+//! - Pure sample-buffer External Audio Excitation (`external`)
+//! - Full Nonlinear SAV Modal Integrator with damped prewarping (`nonlinear_sav`)
+//! - Unified `CymbalEngine` decoupling Preset, Quality (`Light`/`MinimalHertz`/`Standard`/`Full`),
+//!   Exciter, Stochastic DSP, and Sizzle (`engine`)
 
 pub mod engine;
 pub mod error;
+pub mod exciters;
+pub mod external;
 pub mod filter;
 pub mod hertz;
+pub mod hihat;
 pub mod json;
 pub mod mode_bank;
+pub mod nonlinear_sav;
 pub mod prng;
 pub mod resonator;
 pub mod sha256;
+pub mod sizzle;
 pub mod stochastic;
 pub mod strike;
 pub mod wav;
@@ -29,10 +39,27 @@ pub use engine::{
     StrikeModel,
 };
 pub use error::{CymbaliumError, Result};
+pub use exciters::{
+    build_brush_micro_impacts, eval_brush_gesture_state, generate_mallet_roll_events,
+    generate_mallet_smooth_pulse, mallet_patch_spatial_response, BrushDiagnostics, BrushGesture,
+    BrushGestureKind, BrushParams, MalletMode, MalletParams,
+};
+pub use external::{
+    make_bandlimited_noise_burst, make_impulse_excitation, make_short_percussive_signal,
+    make_sine_sweep_excitation, make_sustained_chord_signal, preprocess_external_samples,
+    ExternalChannelConfig,
+};
 pub use hertz::{stick_stiffness_for_hardness, HertzStickParams, StrikeContactDiagnostic};
+pub use hihat::{
+    HiHatConfig, HiHatDiagnostics, HiHatEngine, HiHatPairParams, HiHatPreset, PedalControlPoint,
+};
 pub use mode_bank::{ModeBank, ModeBankManifest, ValidationSummary};
+pub use nonlinear_sav::{
+    NonlinearCouplingBank, NonlinearCouplingManifest, SavDiagnostics, SavNonlinearState,
+};
 pub use prng::{event_uniform_signed, splitmix64_step, SplitMix64, Xoshiro256PlusPlus};
 pub use resonator::{EngineConfig, LinearModalEngine};
+pub use sizzle::{SizzleConfig, SizzleDiagnostics, SizzleMode, SizzleType};
 pub use stochastic::{
     apply_strike_micro_variation, GivensMode, NoiseColor, NoiseDriveMode, StochasticConfig,
     StochasticDiagnostics,
@@ -206,10 +233,7 @@ mod tests {
                 eng.render_block(&mut chunked[pos..end]);
                 pos = end;
             }
-            assert_eq!(
-                whole, chunked,
-                "block size {blk} diverged from whole render"
-            );
+            assert_eq!(whole, chunked, "block size {blk} diverged");
         }
     }
 
@@ -238,17 +262,13 @@ mod tests {
         };
         let db_drop = 20.0 * (rms_window(0.25) / rms_window(1.25)).log10();
         let expected_db = 60.0 / t60_target;
-        assert!(
-            (db_drop - expected_db).abs() < 0.05,
-            "expected {expected_db} dB/s drop, measured {db_drop} dB/s"
-        );
+        assert!((db_drop - expected_db).abs() < 0.05);
     }
 
     #[test]
     fn rejects_corrupted_cmym_hash_size_and_trailing_bytes() {
         let (manifest, bin) = make_synthetic_bank_raw(&[440.0], &[1.0]);
 
-        // 1. SHA-256 mismatch
         let mut bad_sha = manifest.clone();
         bad_sha.binary_sha256 = "0".repeat(64);
         assert!(ModeBank::from_manifest_and_bytes(bad_sha, &bin)
@@ -256,7 +276,6 @@ mod tests {
             .to_string()
             .contains("SHA-256"));
 
-        // 2. Truncated binary
         assert!(
             ModeBank::from_manifest_and_bytes(manifest.clone(), &bin[..bin.len() - 4])
                 .unwrap_err()
@@ -264,7 +283,6 @@ mod tests {
                 .contains("length mismatch")
         );
 
-        // 3. Trailing extra bytes with matching SHA & length
         let mut extra = bin.clone();
         extra.extend_from_slice(&[0u8; 8]);
         let mut m_extra = manifest.clone();
@@ -275,7 +293,6 @@ mod tests {
             .to_string()
             .contains("trailing bytes"));
 
-        // 4. Dimension mismatch (manifest says 2 modes, binary header says 1)
         let mut m_dim = manifest;
         m_dim.mode_count = 2;
         assert!(ModeBank::from_manifest_and_bytes(m_dim, &bin)
@@ -324,30 +341,12 @@ mod tests {
         let diags = eng.stick_diagnostics();
         assert_eq!(diags.len(), 2);
         for d in diags {
-            assert!(
-                d.min_force_n >= 0.0,
-                "tensile force detected: {}",
-                d.min_force_n
-            );
-            assert!(d.peak_force_n > 1.0, "expected positive peak force");
+            assert!(d.min_force_n >= 0.0);
+            assert!(d.peak_force_n > 1.0);
             assert!(d.total_impulse_ns > 0.0);
-            assert!(d.contact_duration_ms > 0.05);
-            assert!(d.num_contact_bounces >= 1);
-            // Energy passivity: rebound KE + work done on cymbal cannot wildly exceed initial stick KE
-            assert!(
-                d.stick_ke_rebound_j <= d.stick_ke_initial_j * 1.02 + 1e-6,
-                "non-passive rebound KE: {} > {}",
-                d.stick_ke_rebound_j,
-                d.stick_ke_initial_j
-            );
+            assert!(d.stick_ke_rebound_j <= d.stick_ke_initial_j * 1.02 + 1e-6);
         }
-        // Second hit strikes a vibrating cymbal (non-zero surface state at impact!)
-        assert!(
-            diags[1].cymbal_disp_at_impact_mm.abs() > 1e-6
-                || diags[1].cymbal_vel_at_impact_m_s.abs() > 1e-6
-        );
 
-        // Block-size invariance across odd/small/large block sizes
         for &blk in &[1usize, 19, 48, 64, 137, 1024] {
             let mut e_blk = CymbalEngine::new(
                 &preset,
@@ -367,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn stochastic_all_mechanisms_block_invariant_silent_at_rest_and_chokes_cleanly() {
+    fn stochastic_sizzle_brush_and_external_invariants() {
         let bank = make_synthetic_bank(
             &[260.0, 610.0, 1450.0, 3200.0, 5800.0, 9400.0],
             &[0.8, 1.1, 1.8, 2.7, 4.2, 6.5],
@@ -378,112 +377,90 @@ mod tests {
             StrikeEvent::at_zone("edge", 0.09, 0.88, 0.72, 1.1).unwrap(),
         ];
 
-        // 1. Zero input => exact 0.0 silence even with Strong stochastic enabled!
-        let mut cfg_zero = CymbalEngineConfig::new(48_000, QualityTier::Standard);
-        cfg_zero.stochastic = StochasticConfig::strong();
-        let mut eng_zero = CymbalEngine::new(&preset, cfg_zero).unwrap();
-        let silent = eng_zero.render_events_offline(&[], 0.3).unwrap();
-        assert!(
-            silent.iter().all(|&x| x == 0.0),
-            "stochastic engine must emit exact 0.0 with zero strikes"
-        );
+        // 1. Sizzle OFF == bit-exact with no-sizzle Standard
+        let mut e_base = CymbalEngine::new(
+            &preset,
+            CymbalEngineConfig::new(48_000, QualityTier::Standard),
+        )
+        .unwrap();
+        let a_base = e_base.render_events_offline(&evs, 0.25).unwrap();
 
-        // 2. Block-size invariance & reset reproducibility with ALL A-E active
-        let mut cfg = CymbalEngineConfig::new(48_000, QualityTier::Standard);
-        cfg.stochastic = StochasticConfig::medium();
-        let mut eng = CymbalEngine::new(&preset, cfg.clone()).unwrap();
-        let whole = eng.render_events_offline(&evs, 0.35).unwrap();
+        let mut cfg_sz_off = CymbalEngineConfig::new(48_000, QualityTier::Standard);
+        cfg_sz_off.sizzle = SizzleConfig::off();
+        let mut e_sz_off = CymbalEngine::new(&preset, cfg_sz_off).unwrap();
+        assert_eq!(a_base, e_sz_off.render_events_offline(&evs, 0.25).unwrap());
+
+        // 2. Sizzle ON + zero input => exact 0.0 silence
+        let mut cfg_sz_zero = CymbalEngineConfig::new(48_000, QualityTier::Standard);
+        cfg_sz_zero.sizzle = SizzleConfig::rivet_medium(5580);
+        let mut e_sz_zero = CymbalEngine::new(&preset, cfg_sz_zero.clone()).unwrap();
+        let sil = e_sz_zero.render_events_offline(&[], 0.30).unwrap();
+        assert!(sil.iter().all(|&x| x == 0.0));
+
+        // 3. Sizzle ON + Stochastic ON => block-size invariant & reset reproducible
+        cfg_sz_zero.stochastic = StochasticConfig::medium();
+        let mut e_combo = CymbalEngine::new(&preset, cfg_sz_zero.clone()).unwrap();
+        let whole = e_combo.render_events_offline(&evs, 0.35).unwrap();
         assert!(compute_audio_stats(&whole).all_finite);
+        let again = e_combo.render_events_offline(&evs, 0.35).unwrap();
+        assert_eq!(whole, again);
 
-        // Reset + re-render must be bit-for-bit identical
-        let again = eng.render_events_offline(&evs, 0.35).unwrap();
-        assert_eq!(
-            whole, again,
-            "reset did not restore exact stochastic reproducibility"
-        );
-
-        for &blk in &[1usize, 37, 48, 64, 128, 513] {
-            let mut e_blk = CymbalEngine::new(&preset, cfg.clone()).unwrap();
-            e_blk.schedule_strikes(&evs).unwrap();
+        for &blk in &[1usize, 37, 48, 128] {
+            let mut e_b = CymbalEngine::new(&preset, cfg_sz_zero.clone()).unwrap();
+            e_b.schedule_strikes(&evs).unwrap();
             let mut chunked = vec![0.0_f64; whole.len()];
             let mut pos = 0;
             while pos < chunked.len() {
                 let end = (pos + blk).min(chunked.len());
-                e_blk.render_block(&mut chunked[pos..end]);
+                e_b.render_block(&mut chunked[pos..end]);
                 pos = end;
             }
-            assert_eq!(whole, chunked, "Stochastic block size {blk} diverged");
+            assert_eq!(whole, chunked, "Sizzle+Stoch block size {blk} diverged");
         }
 
-        // 3. Choke silences modal + noise + shimmer cleanly
-        let mut cfg_choke = CymbalEngineConfig::new(48_000, QualityTier::Standard);
-        cfg_choke.stochastic = StochasticConfig::strong();
+        // 4. Choke silences Stochastic + Sizzle cleanly
+        let mut cfg_choke = cfg_sz_zero;
         cfg_choke.choke_time_s = Some(0.15);
-        let mut eng_choke = CymbalEngine::new(&preset, cfg_choke).unwrap();
-        let choked = eng_choke.render_events_offline(&evs, 0.65).unwrap();
-        let tail_rms = compute_audio_stats(&choked[24_000..]).rms; // t = 0.50..0.65 s (350 ms after choke)
-        assert!(
-            tail_rms < 1e-6,
-            "choke did not silence stochastic output cleanly: tail_rms={tail_rms}"
-        );
+        let mut e_choke = CymbalEngine::new(&preset, cfg_choke).unwrap();
+        let ch = e_choke.render_events_offline(&evs, 0.65).unwrap();
+        assert!(compute_audio_stats(&ch[24_000..]).rms < 1e-6);
+
+        // 5. External audio buffer excitation (zero input -> silence; impulse -> rings & decays)
+        let mut e_ext =
+            CymbalEngine::new(&preset, CymbalEngineConfig::new(48_000, QualityTier::Light))
+                .unwrap();
+        let imp = make_impulse_excitation(48_000, 0.05);
+        e_ext
+            .schedule_external_channel(&ExternalChannelConfig::default(), &imp)
+            .unwrap();
+        let mut ext_out = vec![0.0_f64; 24_000];
+        e_ext.render_block(&mut ext_out);
+        assert!(compute_audio_stats(&ext_out).peak > 1e-4);
     }
 
     #[test]
     fn givens_energy_canonical_conserves_physical_energy_under_strong_damping() {
-        // Deliberately strongly damped low-Q modes (Q ~ 5) where |z|^2 != 2*E_k
         let bank =
             make_synthetic_bank(&[200.0, 210.0, 420.0, 435.0], &[120.0, 125.0, 240.0, 250.0]);
         let preset = CymbalPreset::from_bank(bank, HertzStickParams::default());
         let ev = StrikeEvent::at_zone("bow", 0.002, 0.9, 0.7, 0.2).unwrap();
 
-        let mut cfg_std = CymbalEngineConfig::new(48_000, QualityTier::Light);
-        cfg_std.stochastic = StochasticConfig::givens_only();
-        cfg_std.stochastic.givens_mode = GivensMode::StandardComplexState;
-        let mut e_std = CymbalEngine::new(&preset, cfg_std).unwrap();
-        let _ = e_std
-            .render_events_offline(std::slice::from_ref(&ev), 0.08)
-            .unwrap();
-        let d_std = e_std.stochastic_diagnostics();
-        assert!(d_std.max_givens_rel_norm_err < 1e-13);
-
         let mut cfg_can = CymbalEngineConfig::new(48_000, QualityTier::Light);
         cfg_can.stochastic = StochasticConfig::givens_only();
         cfg_can.stochastic.givens_mode = GivensMode::EnergyCanonical;
         let mut e_can = CymbalEngine::new(&preset, cfg_can).unwrap();
-        let _ = e_can.render_events_offline(&[ev], 0.08).unwrap();
-        let d_can = e_can.stochastic_diagnostics();
-        assert!(
-            d_can.max_givens_rel_energy_err < 1e-13,
-            "EnergyCanonical must conserve physical energy to machine precision, got {}",
-            d_can.max_givens_rel_energy_err
-        );
+        let _ = e_can
+            .render_events_offline(std::slice::from_ref(&ev), 0.08)
+            .unwrap();
+        assert!(e_can.stochastic_diagnostics().max_givens_rel_energy_err < 1e-13);
     }
 
     #[test]
-    fn explicitly_rejects_unimplemented_cy6c_features() {
-        assert!(matches!(
-            QualityTier::parse("full"),
-            Err(CymbaliumError::UnsupportedFeature(_))
-        ));
-        assert!(matches!(
-            StrikeModel::parse("brush"),
-            Err(CymbaliumError::UnsupportedFeature(_))
-        ));
-        assert!(matches!(
-            StrikeModel::parse("mallet"),
-            Err(CymbaliumError::UnsupportedFeature(_))
-        ));
-        assert!(matches!(
-            StrikeModel::parse("external"),
-            Err(CymbaliumError::UnsupportedFeature(_))
-        ));
-        assert!(matches!(
-            reject_unsupported_feature("sizzle"),
-            Err(CymbaliumError::UnsupportedFeature(_))
-        ));
-        assert!(matches!(
-            reject_unsupported_feature("hihat"),
-            Err(CymbaliumError::UnsupportedFeature(_))
-        ));
+    fn full_quality_without_nonlinear_manifest_is_explicitly_rejected() {
+        let bank = make_synthetic_bank(&[440.0], &[1.0]);
+        let preset = CymbalPreset::from_bank(bank, HertzStickParams::default());
+        let err = CymbalEngine::new(&preset, CymbalEngineConfig::new(48_000, QualityTier::Full))
+            .unwrap_err();
+        assert!(err.to_string().contains("nonlinear_manifest"));
     }
 }

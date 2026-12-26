@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "cymbalium-cli"
-version = "0.2.0-cy6b"
+version = "0.3.0-cy6c"
 dependencies = [
  "cymbalium-core",
 ]
 
 [[package]]
 name = "cymbalium-core"
-version = "0.2.0-cy6b"
+version = "0.3.0-cy6c"

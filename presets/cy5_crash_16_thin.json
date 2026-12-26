@@ -9,6 +9,7 @@
   "default_contact_time_ms": 0.22,
   "provenance_license_status": "REVIEW_BEFORE_PUBLIC_MIT",
   "base_mode_manifest": "../assets/modes/cy5_crash_16_thin_base.cmym.json",
+  "nonlinear_manifest": "../assets/nonlinear/cy5_crash_16_thin.cmyn.json",
   "hertz_stick": {
     "stick_mass_kg": 0.022,
     "contact_stiffness_base": 85000000.0,

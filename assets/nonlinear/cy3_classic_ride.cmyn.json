@@ -1,0 +1,28 @@
+{
+  "format_version": "cymbalium-nonlinear-v1",
+  "instrument_id": "cy3_classic_ride",
+  "generator_version": "cymbal-lab 0.5.5-cy55 -> export_modes.py v1",
+  "source_artifact_hash": "81246b24f6c5bb379aa3b3edf33b328574b9d373e649b6b6df56938b07afea83",
+  "n_coupled": 48,
+  "strain_rank": 20,
+  "oversample": 2,
+  "relaxation_factor": 0.7,
+  "include_quadratic": true,
+  "include_cubic": true,
+  "physical_impulse_scale": 0.16,
+  "sav_shift_c0": 5.0,
+  "exact_damped_prewarp": false,
+  "svd_strain_energy_captured": 0.890189924738577,
+  "binary_file": "cy3_classic_ride.cmyn.bin",
+  "binary_endianness": "little",
+  "binary_float_type": "f64",
+  "binary_byte_length": 376536,
+  "binary_sha256": "c99af061c284e1f5cd58ab4c378e7bea6b5b5386d1d7e777affcf2b5ed9ebf67",
+  "provenance": {
+    "origin_phase": "CY3 / CY5",
+    "physical_model": "Rank-20 SVD von Karman + Sanders-Koiter membrane strain coupling (48 coupled modes)",
+    "calibration_basis": "Pure physical shell model + CY2 mount damping (no external recordings used)",
+    "license_status": "MIT_CLEAN",
+    "redistribution_note": "Generated solely from Sanders-Koiter FEM and analytical radiation; no reference recordings used."
+  }
+}

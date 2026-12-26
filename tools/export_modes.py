@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Export precomputed cymbal-lab modal artifacts into Cymbalium CMYM v1 format.
+"""Export precomputed cymbal-lab modal & nonlinear artifacts into Cymbalium CMYM v1 / CMYN v1 format.
 
-Reads precomputed/cached CY1 plate and CY3/CY4/CY5 Sanders-Koiter FEM artifacts
-from the sibling `../cymbal-lab` repository and writes:
-  - `assets/modes/<id>.cmym.json`      (manifest + provenance + normalization + SHA-256)
-  - `assets/modes/<id>.cmym.bin`       (little-endian f64 CMYM v1 binary payload)
-  - `assets/modes/<id>_base.cmym.json` (unhammered axisymmetric base bank for Minimal-Hertz)
-  - `assets/modes/<id>_base.cmym.bin`
-  - `presets/<id>.json`                (Preset JSON referencing active/base manifests & hertz_stick)
+Reads precomputed/cached CY1 plate, CY3/CY4/CY5 Sanders-Koiter FEM artifacts, Dual-Shell Hi-Hat
+Top/Bottom banks, and Full Nonlinear SAV coupling tensors from sibling `../cymbal-lab` and writes:
+  - `assets/modes/<id>.cmym.json` / `.cmym.bin`      (linear mode banks + *_base for Minimal-Hertz)
+  - `assets/modes/cy5_hihat_14_{top,bottom}.cmym.*`  (Dual-Shell 14" Hi-Hat Top & Bottom banks)
+  - `assets/nonlinear/<id>.cmyn.json` / `.cmyn.bin`  (low-rank SVD von Karman SAV tensors)
+  - `presets/<id>.json`                              (user-facing Preset JSONs)
 
 Strict safety:
   - Enforces single-thread BLAS/OMP before importing NumPy/SciPy.
   - Never copies any external audio recordings.
-  - Preserves CY6a CMYM v1 binary compatibility 100%.
-  - Explicitly tags provenance & pre-publication license review status per instrument.
+  - Preserves CY6a/CY6b CMYM v1 binary compatibility 100%.
+  - Explicitly tags provenance & pre-publication license review status per asset.
 """
 
 from __future__ import annotations
@@ -41,9 +40,12 @@ from cymbal_lab import __version__ as CYMBAL_LAB_VERSION
 from cymbal_lab.asymmetry import PerturbedModalBank
 from cymbal_lab.config import CymbalConfig
 from cymbal_lab.engine import ComputeQualityConfig, build_cy5_preset_library, compile_cymbal
+from cymbal_lab.hihat import HiHatPairParams, compile_hihat_pair
 from cymbal_lab.modes import ModalBank, generate_modes
+from cymbal_lab.nonlinear_modal import SparseNonlinearCoupling
 
 MODES_DIR = CYMBALIUM_ROOT / "assets" / "modes"
+NL_DIR = CYMBALIUM_ROOT / "assets" / "nonlinear"
 PRESETS_DIR = CYMBALIUM_ROOT / "presets"
 
 
@@ -73,10 +75,8 @@ def pack_cmym_v1(bank: ModalBank) -> tuple[bytes, int, int, int]:
     b_cnt = len(mixing_blocks)
 
     chunks: list[bytes] = []
-    # 24-byte header: magic 'CMYM', version=1, flags=0, M, G, B
     chunks.append(struct.pack("<4sIIIII", b"CMYM", 1, 0, m, g, b_cnt))
 
-    # Per-mode f64 arrays (from active/perturbed bank)
     for arr in (
         bank.frequencies_hz,
         bank.decay_rates,
@@ -88,7 +88,6 @@ def pack_cmym_v1(bank: ModalBank) -> tuple[bytes, int, int, int]:
         assert a64.shape == (m,)
         chunks.append(a64.tobytes())
 
-    # Spatial basis arrays (from base_bank when PerturbedModalBank, else bank itself)
     chunks.append(np.ascontiguousarray(spatial_src.nodal_diameters, dtype="<u4").tobytes())
     chunks.append(np.ascontiguousarray(spatial_src.nodal_circles, dtype="<u4").tobytes())
     chunks.append(np.ascontiguousarray(spatial_src.angular_parity, dtype="i1").tobytes())
@@ -97,7 +96,6 @@ def pack_cmym_v1(bank: ModalBank) -> tuple[bytes, int, int, int]:
     assert rp.shape == (m, g)
     chunks.append(rp.tobytes())
 
-    # Optional mixing blocks
     for blk_idx, c_blk in mixing_blocks:
         l_blk = int(blk_idx.shape[0])
         chunks.append(struct.pack("<I", l_blk))
@@ -106,8 +104,26 @@ def pack_cmym_v1(bank: ModalBank) -> tuple[bytes, int, int, int]:
         assert c64.shape == (l_blk, l_blk)
         chunks.append(c64.tobytes())
 
-    payload = b"".join(chunks)
-    return payload, m, g, b_cnt
+    return b"".join(chunks), m, g, b_cnt
+
+
+def pack_cmyn_v1(coupling: SparseNonlinearCoupling) -> tuple[bytes, int, int]:
+    """Serialize SparseNonlinearCoupling into exact little-endian CMYN v1 bytes."""
+    n_nl = int(coupling.n_coupled)
+    rank = int(coupling.rank)
+    chunks: list[bytes] = []
+    # 24-byte header: magic 'CMYN', version=1, flags=0, n_coupled, strain_rank, reserved=0
+    chunks.append(struct.pack("<4sIIIII", b"CMYN", 1, 0, n_nl, rank, 0))
+    idx_u32 = np.ascontiguousarray(coupling.coupled_indices, dtype="<u4")
+    assert idx_u32.shape == (n_nl,)
+    chunks.append(idx_u32.tobytes())
+    l64 = np.ascontiguousarray(coupling.L_mat, dtype="<f8")
+    assert l64.shape == (rank, n_nl)
+    chunks.append(l64.tobytes())
+    s64 = np.ascontiguousarray(coupling.S_tensor, dtype="<f8")
+    assert s64.shape == (rank, n_nl, n_nl)
+    chunks.append(s64.tobytes())
+    return b"".join(chunks), n_nl, rank
 
 
 def export_mode_bank(
@@ -130,7 +146,6 @@ def export_mode_bank(
 
     bin_name = f"{bank_id}.cmym.bin"
     manifest_name = f"{bank_id}.cmym.json"
-
     _atomic_write_bytes(MODES_DIR / bin_name, bin_bytes)
 
     manifest = {
@@ -156,10 +171,65 @@ def export_mode_bank(
     }
     _atomic_write_json(MODES_DIR / manifest_name, manifest)
     print(
-        f"  [EXPORT] {bank_id:27s} | M={m:4d} | G={g:3d} | blocks={b_cnt} "
-        f"| bytes={len(bin_bytes):7d} | sha256={bin_sha[:12]}..."
+        f"  [CMYM] {bank_id:27s} | M={m:4d} | G={g:3d} | blocks={b_cnt} "
+        f"| bytes={len(bin_bytes):7d} | sha256={bin_sha[:12]}...",
+        flush=True,
     )
     return manifest_name, manifest
+
+
+def export_nonlinear_bank(
+    inst_id: str,
+    coupling: SparseNonlinearCoupling,
+    exact_damped_prewarp: bool,
+    provenance: dict[str, str],
+    source_meta_blob: dict[str, Any],
+) -> str:
+    bin_bytes, n_nl, rank = pack_cmyn_v1(coupling)
+    bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+    src_hash = hashlib.sha256(
+        json.dumps(source_meta_blob, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+    bin_name = f"{inst_id}.cmyn.bin"
+    manifest_name = f"{inst_id}.cmyn.json"
+    _atomic_write_bytes(NL_DIR / bin_name, bin_bytes)
+
+    cfg = coupling.config
+    nl_prov = dict(provenance)
+    nl_prov["physical_model"] = (
+        f"Rank-{rank} SVD von Karman + Sanders-Koiter membrane strain coupling ({n_nl} coupled modes)"
+    )
+
+    manifest = {
+        "format_version": "cymbalium-nonlinear-v1",
+        "instrument_id": inst_id,
+        "generator_version": f"cymbal-lab {CYMBAL_LAB_VERSION} -> export_modes.py v1",
+        "source_artifact_hash": src_hash,
+        "n_coupled": n_nl,
+        "strain_rank": rank,
+        "oversample": int(cfg.oversample),
+        "relaxation_factor": float(cfg.relaxation_factor),
+        "include_quadratic": bool(cfg.include_quadratic),
+        "include_cubic": bool(cfg.include_cubic),
+        "physical_impulse_scale": float(cfg.physical_impulse_scale),
+        "sav_shift_c0": float(cfg.sav_shift_c0),
+        "exact_damped_prewarp": bool(exact_damped_prewarp),
+        "svd_strain_energy_captured": float(coupling.metadata.get("svd_strain_energy_captured", 0.0)),
+        "binary_file": bin_name,
+        "binary_endianness": "little",
+        "binary_float_type": "f64",
+        "binary_byte_length": len(bin_bytes),
+        "binary_sha256": bin_sha,
+        "provenance": nl_prov,
+    }
+    _atomic_write_json(NL_DIR / manifest_name, manifest)
+    print(
+        f"  [CMYN] {inst_id:27s} | N_nl={n_nl:2d} | R={rank:2d} | ov={cfg.oversample} "
+        f"| bytes={len(bin_bytes):7d} | sha256={bin_sha[:12]}...",
+        flush=True,
+    )
+    return manifest_name
 
 
 def write_preset_json(
@@ -172,6 +242,7 @@ def write_preset_json(
     normalization: dict[str, Any],
     provenance: dict[str, str],
     hertz_stick: dict[str, Any] | None = None,
+    nonlinear_manifest_name: str | None = None,
 ) -> None:
     preset: dict[str, Any] = {
         "schema": "cymbalium-preset-v1",
@@ -186,13 +257,15 @@ def write_preset_json(
     }
     if base_manifest_name is not None:
         preset["base_mode_manifest"] = f"../assets/modes/{base_manifest_name}"
+    if nonlinear_manifest_name is not None:
+        preset["nonlinear_manifest"] = f"../assets/nonlinear/{nonlinear_manifest_name}"
     if hertz_stick is not None:
         preset["hertz_stick"] = hertz_stick
     _atomic_write_json(PRESETS_DIR / f"{preset_id}.json", preset)
 
 
 def main() -> None:
-    print("=== Exporting CY1 / CY3 / CY4 / CY5 Mode Banks (Active + Minimal-Hertz Base) to CMYM v1 ===")
+    print("=== Exporting CY1 / CY3 / CY4 / CY5 Mode Banks, Hi-Hat Pair, & Nonlinear SAV Couplings ===")
     sr = 48000
 
     # 1. CY1 Model B Plate (32 & 128 Modes — pure analytical Kirchhoff-Love plate, MIT clean!)
@@ -243,14 +316,17 @@ def main() -> None:
         )
         write_preset_json(inst_id, disp, "metallic_plate", desc, m_name, None, norm, prov)
 
-    # 2. All 7 CY3 / CY4 / CY5 Ride & Crash Shell Presets (Active Hammered + Unhammered Base!)
+    # 2. All 7 CY3 / CY4 / CY5 Ride & Crash Shell Presets (+ Minimal-Hertz Base + Optional CMYN SAV!)
     presets = build_cy5_preset_library(CYMBAL_LAB_ROOT)
     q_std = ComputeQualityConfig(tier="standard", linear_mode_count=512, nonlinear_mode_count=0, oversample=2)
+    q_full = ComputeQualityConfig(tier="full", linear_mode_count=512, nonlinear_mode_count=48, svd_rank=20, oversample=2)
 
     cy4_review_note = (
         "Inherits CY4 scalar damping/Fresnel basis; contains NO external audio. "
         "Review alongside cy4_natural_ride before public MIT release."
     )
+
+    nl_enabled_ids = {"cy3_classic_ride", "cy4_natural_ride", "cy5_crash_16_thin", "cy5_crash_18_medium"}
 
     shell_exports = [
         (
@@ -351,7 +427,14 @@ def main() -> None:
 
     for inst_id, spec_key, disp_name, fam, prov in shell_exports:
         spec = presets[spec_key]
-        art = compile_cymbal(spec, q_std, CYMBAL_LAB_ROOT, sample_rate=sr, build_nonlinear=False)
+        need_nl = inst_id in nl_enabled_ids
+        art = compile_cymbal(
+            spec,
+            q_full if need_nl else q_std,
+            CYMBAL_LAB_ROOT,
+            sample_rate=sr,
+            build_nonlinear=need_nl,
+        )
         sh = spec.shell
         sz = spec.strike_zones
         geom = {
@@ -385,12 +468,9 @@ def main() -> None:
             "seed": spec.seed,
         }
 
-        # Active (hammered) bank
         m_active, _ = export_mode_bank(
             inst_id, disp_name, fam, spec.description, art.bank_active, sr, prov, geom, norm, src_blob
         )
-
-        # Unhammered base bank for Minimal-Hertz tier
         base_prov = dict(prov)
         base_prov["physical_model"] = prov["physical_model"].replace(" + Virtual Hammering", " (unhammered base)")
         m_base, _ = export_mode_bank(
@@ -406,6 +486,12 @@ def main() -> None:
             {**src_blob, "variant": "unhammered_base"},
         )
 
+        nl_manifest_name = None
+        if need_nl and art.coupling is not None:
+            nl_manifest_name = export_nonlinear_bank(
+                inst_id, art.coupling, spec.exact_damped_prewarp, prov, src_blob
+            )
+
         write_preset_json(
             inst_id,
             disp_name,
@@ -416,9 +502,84 @@ def main() -> None:
             norm,
             prov,
             hertz_stick=asdict(spec.hertz_stick),
+            nonlinear_manifest_name=nl_manifest_name,
         )
 
-    print("Done exporting all 9 CY6b presets (16 CMYM v1 mode banks including Minimal-Hertz bases).")
+    # 3. CY5/CY5.5 14" Dual-Shell Hi-Hat Pair (Top + Bottom CMYM v1 manifests + Pair Preset!)
+    hh_params = HiHatPairParams()
+    hh_pair = compile_hihat_pair(hh_params, CYMBAL_LAB_ROOT, sample_rate=sr)
+    hh_prov = {
+        "origin_phase": "CY5 / CY5.5",
+        "physical_model": "Dual-Shell 14\" Axisymmetric Sanders-Koiter FEM (Top + Bottom) + 3D Fresnel + Virtual Hammering",
+        "calibration_basis": "Physical 14\" Hi-Hat pair geometry building on CY4 scalar damping/Fresnel basis; improved CY5.5 Pedal Chick",
+        "license_status": "REVIEW_BEFORE_PUBLIC_MIT",
+        "redistribution_note": cy4_review_note,
+    }
+
+    hh_manifests = {}
+    for role, art_p in [("top", hh_pair.top), ("bottom", hh_pair.bottom)]:
+        sh = art_p.spec.shell
+        sz = art_p.spec.strike_zones
+        geom = {
+            "profile_type": sh.profile_type,
+            "diameter_m": float(sh.outer_diameter_m),
+            "thickness_summary": (
+                f"bell {sh.thickness_bell_m * 1e3:.2f} mm -> "
+                f"bow {sh.thickness_bow_m * 1e3:.2f} mm -> "
+                f"edge {sh.thickness_edge_m * 1e3:.2f} mm"
+            ),
+            "density_kg_m3": float(sh.density_kg_m3),
+            "youngs_modulus_pa": float(sh.youngs_modulus_pa),
+            "poissons_ratio": float(sh.poissons_ratio),
+            "shell_mass_kg": float(art_p.shell_mass_kg),
+        }
+        norm = {
+            "modal_mass": "unit_modal_mass",
+            "output_gain": float(hh_params.output_gain),
+            "reference_impulse_scale": float(sz.reference_impulse_scale),
+            "default_contact_time_ms": float(sz.unidirectional_contact_time_ms),
+            "bell_radius_norm": float(sz.bell_radius_norm),
+            "bow_radius_norm": float(sz.bow_radius_norm),
+            "edge_radius_norm": float(sz.edge_radius_norm),
+            "stick_hardness_scale": float(sz.stick_hardness_scale),
+            "bell_hardness_scale": float(sz.bell_hardness_scale),
+            "bell_level_trim_db": 0.0,
+        }
+        m_name, _ = export_mode_bank(
+            f"cy5_hihat_14_{role}",
+            f"CY5 14\" Hi-Hat {role.capitalize()} Cymbal (256 Modes)",
+            "hihat_plate",
+            art_p.spec.description,
+            art_p.bank_active,
+            sr,
+            hh_prov,
+            geom,
+            norm,
+            {"spec_name": art_p.spec.name, "compile_stats": art_p.compile_stats},
+        )
+        hh_manifests[role] = m_name
+
+    hh_params_dict = asdict(hh_params)
+    hh_params_dict["default_pedal_chick_character"] = 1.0
+    hh_params_dict["default_open_shimmer"] = 0.0
+    hh_preset = {
+        "schema": "cymbalium-hihat-preset-v1",
+        "preset_id": "cy5_hihat_14_pair",
+        "display_name": "CY5/CY5.5 14\" Dual-Shell Hi-Hat (2x256 Modes)",
+        "family": "hihat",
+        "description": (
+            "14-inch Dual-Shell Hi-Hat (thinner Top + heavier Bottom) with 6-point unilateral Hertz rim "
+            "collisions, pedal gap trajectory, improved CY5.5 progressive Pedal Chick (legacy compatible at 0.0), "
+            "Open Shimmer, Choke, and Brush-on-Hi-Hat support."
+        ),
+        "top_mode_manifest": f"../assets/modes/{hh_manifests['top']}",
+        "bottom_mode_manifest": f"../assets/modes/{hh_manifests['bottom']}",
+        "hihat_params": hh_params_dict,
+        "provenance_license_status": hh_prov["license_status"],
+    }
+    _atomic_write_json(PRESETS_DIR / "cy5_hihat_14_pair.json", hh_preset)
+    print("  [PRESET] cy5_hihat_14_pair.json (Dual-Shell Top+Bottom CMYM v1)", flush=True)
+    print("Done exporting all CY6c assets (10 presets: 18 CMYM v1 mode banks + 4 CMYN v1 SAV banks).")
 
 
 if __name__ == "__main__":

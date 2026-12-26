@@ -1,10 +1,10 @@
-//! Cymbalium CLI — inspect/validate presets & mode banks and render 48 kHz / PCM24 / Mono WAVs.
+//! Cymbalium CLI (CY6c) — inspect/validate presets & mode banks and render 48 kHz / PCM24 / Mono WAVs.
 //!
-//! Subcommands:
-//!   cymbalium info <preset_or_mode.json> [--quality <tier>] [--stochastic <preset|json>]
-//!   cymbalium validate <preset_or_mode.json>
-//!   cymbalium render-hit --mode <path> --out <wav> [options]
-//!   cymbalium render-events --mode <path> --events <events.json> --out <wav> [options]
+//! Supports Single-Shell Ride / Crash / Plate presets AND Dual-Shell Hi-Hat presets,
+//! Stick / Mallet / Brush / External Audio exciters, Stochastic DSP A–E, Rivet / Chain Sizzle,
+//! Improved CY5.5 Pedal Chick, and Full Nonlinear SAV (`--quality full`).
+
+mod wav_io;
 
 use std::env;
 use std::fs;
@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use cymbalium_core::json::parse_json;
+use cymbalium_core::json::{parse_json, JsonValue};
 use cymbalium_core::{
-    compute_audio_stats, event_uniform_signed, normalize_audio, parse_events_json,
-    reject_unsupported_feature, write_wav_pcm24_mono, CymbalEngine, CymbalEngineConfig,
-    CymbalPreset, QualityTier, SplitMix64, StochasticConfig, StrikeEvent, StrikeModel,
-    Xoshiro256PlusPlus,
+    compute_audio_stats, event_uniform_signed, generate_mallet_roll_events,
+    make_bandlimited_noise_burst, make_impulse_excitation, make_short_percussive_signal,
+    make_sine_sweep_excitation, make_sustained_chord_signal, normalize_audio, parse_events_json,
+    reject_unsupported_feature, write_wav_pcm24_mono, AudioStats, BrushGesture, BrushParams,
+    CymbalEngine, CymbalEngineConfig, CymbalPreset, ExternalChannelConfig, HiHatConfig,
+    HiHatEngine, HiHatPreset, MalletMode, MalletParams, PedalControlPoint, QualityTier,
+    SizzleConfig, SplitMix64, StochasticConfig, StrikeEvent, StrikeModel, Xoshiro256PlusPlus,
 };
 
 fn print_usage() {
@@ -25,41 +28,48 @@ fn print_usage() {
         "Cymbalium CLI ({})\n\
          \n\
          Usage:\n\
-         \x20 cymbalium info <preset_or_mode.json> [--quality <tier>] [--stochastic <preset|json>]\n\
+         \x20 cymbalium info <preset_or_mode.json> [--quality <tier>] [--stochastic <spec>]\n\
          \x20 cymbalium validate <preset_or_mode.json>\n\
          \x20 cymbalium render-hit --mode <path> --out <out.wav> [options]\n\
          \x20 cymbalium render-events --mode <path> --events <events.json> --out <out.wav> [options]\n\
          \n\
-         Options (render-hit):\n\
-         \x20 --zone <bell|bow|edge>    Strike zone (default: bow)\n\
-         \x20 --r <0..1>                Normalized strike radius (overrides --zone radius)\n\
-         \x20 --theta <rad>             Strike angle in radians (default: 0.0)\n\
-         \x20 --velocity <0..1>         Strike velocity (default: 0.75)\n\
-         \x20 --hardness <0..1>         Stick hardness (default: 0.65)\n\
-         \x20 --time <sec>              Strike onset time in seconds (default: 0.02)\n\
-         \x20 --duration <sec>          Output duration in seconds (default: 3.5)\n\
+         Quality & Exciter Options:\n\
+         \x20 --preset <path>           Alias for --mode <path> (auto-detects Single-Shell vs Hi-Hat)\n\
+         \x20 --quality <tier>          light (default) | minimal-hertz | standard | full\n\
+         \x20 --strike-model <model>    unidirectional | hertz | mallet-hertz | mallet-pulse\n\
+         \x20 --mallet <spec>           soft_felt | medium_felt | hard_rubber | path.json\n\
+         \x20 --mallet-mode <mode>      hertz (default) | smooth_pulse\n\
+         \x20 --brush <spec>            ride_v2 | ride_v1 | hihat | path.json\n\
+         \x20 --stochastic <spec>       off | mild | medium | strong | drift-only | givens-only |\n\
+         \x20                           crash-thin | crash-medium | path.json\n\
+         \x20 --sizzle <spec>           off | rivet_mild | rivet_medium | chain | path.json\n\
+         \x20 --external-wav <wav>      Excite resonator with external mono/stereo WAV file\n\
+         \x20 --external-r <0..1>       External excitation radius (default: 0.62)\n\
+         \x20 --external-theta <rad>    External excitation angle (default: 0.0)\n\
+         \x20 --external-gain <f64>     External excitation gain (default: 1.0)\n\
+         \x20 --external-start <sec>    External excitation onset time (default: 0.0)\n\
+         \x20 --dry-mix <f64>           Dry external audio mix (default: 0.0 = wet only)\n\
          \n\
-         CY6b Engine & Stochastic Options:\n\
-         \x20 --preset <path>           Alias for --mode <path>\n\
-         \x20 --quality <tier>          Compute quality: light (default), minimal-hertz, standard\n\
-         \x20                           (Note: 'full' nonlinear SAV is CY6c and explicitly rejected)\n\
-         \x20 --strike-model <model>    unidirectional | hertz (defaults from --quality)\n\
-         \x20 --stochastic <spec>       Preset name (off, mild, medium, strong, drift-only,\n\
-         \x20                           givens-only, crash-thin, crash-medium) or path to JSON file\n\
-         \x20 --seed <u64>              Set all three seeds deterministically from a base seed\n\
-         \x20 --instrument-seed <u64>   Override instrument_seed (OU modal drift)\n\
-         \x20 --performance-seed <u64>  Override performance_seed (strike micro-variation)\n\
-         \x20 --noise-seed <u64>        Override noise_seed (noise excitation, Givens, shimmer)\n\
-         \x20 --choke <sec>             Optional hand choke onset time [s]\n\
+         Hi-Hat Options:\n\
+         \x20 --chick <f64>             Pedal chick character: 0.0 (legacy CY5) .. 1.0 (improved CY5.5)\n\
+         \x20 --open-shimmer <f64>      Open Hi-Hat shimmer amount (default: 0.0)\n\
+         \x20 --chick-seed <u64>        Deterministic seed for Pedal Chick / Open Shimmer\n\
+         \x20 --gap-mm <f64>            Constant pedal gap [mm] for render-hit (e.g. -0.18, 0.5, 14.0)\n\
          \n\
-         Shared Render Options:\n\
+         Shared Options:\n\
          \x20 --sr <hz>                 Sample rate in Hz (default: 48000)\n\
          \x20 --block-size <n>          Internal render chunk size (default: 512)\n\
+         \x20 --seed <u64>              Set derived stochastic seeds\n\
+         \x20 --instrument-seed <u64>   Override instrument_seed\n\
+         \x20 --performance-seed <u64>  Override performance_seed\n\
+         \x20 --noise-seed <u64>        Override noise_seed\n\
+         \x20 --choke <sec>             Hand choke onset time [s]\n\
          \x20 --gain <f64>              Override output gain\n\
          \x20 --contact-ms <f64>        Override unidirectional base contact duration [ms]\n\
          \x20 --adapt-zones             Apply preset zone radius/hardness/bell-trim adaptation\n\
+         \x20 --sav-gamma <f64>         Override Full SAV relaxation_factor (e.g. 0.0 for linear limit)\n\
          \x20 --normalize <dBFS>        Also write a peak-normalized copy (e.g. -1.0)\n\
-         \x20 --dump-diagnostics <json> Write Hertz contact & stochastic diagnostics to JSON",
+         \x20 --dump-diagnostics <json> Write physical/stochastic/SAV/Hi-Hat diagnostics JSON",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -86,6 +96,12 @@ fn main() {
     }
 }
 
+fn is_hihat_preset_file(path: &Path) -> Result<bool, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let val = parse_json(&text).map_err(|e| e.to_string())?;
+    Ok(val.get("top_mode_manifest").is_some())
+}
+
 fn load_stochastic_spec(spec: &str) -> Result<StochasticConfig, String> {
     if spec.ends_with(".json") || Path::new(spec).is_file() {
         let text = fs::read_to_string(spec)
@@ -97,11 +113,79 @@ fn load_stochastic_spec(spec: &str) -> Result<StochasticConfig, String> {
     }
 }
 
+fn load_sizzle_spec(spec: &str) -> Result<SizzleConfig, String> {
+    if spec.ends_with(".json") || Path::new(spec).is_file() {
+        let text = fs::read_to_string(spec)
+            .map_err(|e| format!("failed to read sizzle config '{spec}': {e}"))?;
+        let val = parse_json(&text).map_err(|e| e.to_string())?;
+        SizzleConfig::from_json(&val).map_err(|e| e.to_string())
+    } else {
+        SizzleConfig::from_preset_name(spec).map_err(|e| e.to_string())
+    }
+}
+
+fn load_mallet_spec(spec: &str, mode: MalletMode) -> Result<MalletParams, String> {
+    if spec.ends_with(".json") || Path::new(spec).is_file() {
+        let text = fs::read_to_string(spec)
+            .map_err(|e| format!("failed to read mallet config '{spec}': {e}"))?;
+        let val = parse_json(&text).map_err(|e| e.to_string())?;
+        MalletParams::from_json(&val).map_err(|e| e.to_string())
+    } else {
+        MalletParams::from_preset_name(spec, mode).map_err(|e| e.to_string())
+    }
+}
+
+fn load_brush_spec(spec: &str) -> Result<BrushParams, String> {
+    if spec.ends_with(".json") || Path::new(spec).is_file() {
+        let text = fs::read_to_string(spec)
+            .map_err(|e| format!("failed to read brush config '{spec}': {e}"))?;
+        let val = parse_json(&text).map_err(|e| e.to_string())?;
+        BrushParams::from_json(&val).map_err(|e| e.to_string())
+    } else {
+        BrushParams::from_preset_name(spec).map_err(|e| e.to_string())
+    }
+}
+
 fn cmd_info(args: &[String]) -> Result<(), String> {
-    let path = args.first().ok_or_else(|| {
-        "usage: cymbalium info <preset_or_mode.json> [--quality <tier>] [--stochastic <spec>]"
-            .to_string()
-    })?;
+    let path_str = args
+        .first()
+        .ok_or_else(|| "usage: cymbalium info <preset_or_mode.json>".to_string())?;
+    let path = PathBuf::from(path_str);
+
+    if is_hihat_preset_file(&path)? {
+        let hh = HiHatPreset::load_from_path(&path).map_err(|e| e.to_string())?;
+        let st = hh.top_bank.validate().map_err(|e| e.to_string())?;
+        let sb = hh.bottom_bank.validate().map_err(|e| e.to_string())?;
+        println!("Preset ID         : {}", hh.preset_id);
+        println!("Display Name      : {}", hh.display_name);
+        println!("Family            : hihat (Dual-Shell)");
+        println!(
+            "Top Bank          : {} ({} modes, f=[{:.1}, {:.1}] Hz, blocks={})",
+            st.instrument_id, st.mode_count, st.min_freq_hz, st.max_freq_hz, st.mixing_block_count
+        );
+        println!(
+            "Bottom Bank       : {} ({} modes, f=[{:.1}, {:.1}] Hz, blocks={})",
+            sb.instrument_id, sb.mode_count, sb.min_freq_hz, sb.max_freq_hz, sb.mixing_block_count
+        );
+        println!(
+            "Hi-Hat Coupling   : oversample={}x, rim_points={}, rim_K={:.2e}, tilt={:.2} mm, closed_damp={:.1}/s, air_damp={:.1}/s",
+            hh.params.oversample,
+            hh.params.num_rim_points,
+            hh.params.rim_stiffness_k_hh,
+            hh.params.rim_tilt_mm,
+            hh.params.closed_extra_damping_1_s,
+            hh.params.air_cavity_damping_1_s
+        );
+        println!(
+            "Pedal Chick       : default_character={:.2} (0.0=legacy CY5, 1.0=improved CY5.5)",
+            hh.params.default_pedal_chick_character
+        );
+        println!(
+            "Provenance        : license={}",
+            hh.top_bank.manifest.provenance.license_status
+        );
+        return Ok(());
+    }
 
     let mut quality = QualityTier::Standard;
     let mut stoch = StochasticConfig::off();
@@ -120,7 +204,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let preset = CymbalPreset::load_from_path(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+    let preset = CymbalPreset::load_from_path(&path).map_err(|e| e.to_string())?;
     let bank = preset.bank_for_quality(quality);
     let sum = bank.validate().map_err(|e| e.to_string())?;
     let m = &bank.manifest;
@@ -129,8 +213,6 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     println!("Display Name      : {}", preset.display_name);
     println!("Family            : {}", preset.family);
     println!("Format Version    : {}", m.format_version);
-    println!("Generator Version : {}", m.generator_version);
-    println!("Source Hash       : {}", m.source_artifact_hash);
     println!("Mode Count        : {}", sum.mode_count);
     println!(
         "Frequency Range   : {:.2} Hz .. {:.2} Hz",
@@ -147,88 +229,73 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     println!(
         "Minimal-Hertz Base: {}",
         if preset.base_bank.is_some() {
-            "available (unhammered axisymmetric shell bank)"
+            "available"
         } else {
-            "shared with active bank (no separate hammering blocks)"
+            "shared with active bank"
         }
     );
     println!(
-        "Geometry/Material : {}, D={:.4} m, mass={:.4} kg, rho={:.1}, E={:.3e}, nu={:.3}",
-        m.geometry_material.profile_type,
-        m.geometry_material.diameter_m,
-        m.geometry_material.shell_mass_kg,
-        m.geometry_material.density_kg_m3,
-        m.geometry_material.youngs_modulus_pa,
-        m.geometry_material.poissons_ratio
+        "Full Nonlinear SAV: {}",
+        if let Some(nl) = &preset.nonlinear_bank {
+            format!(
+                "available (CMYN v1: N_nl={}, R={}, ov={}x, gamma={:.2}, C0={:.1}, sha256={}...)",
+                nl.manifest.n_coupled,
+                nl.manifest.strain_rank,
+                nl.manifest.oversample,
+                nl.manifest.relaxation_factor,
+                nl.manifest.sav_shift_c0,
+                &nl.manifest.binary_sha256[..12]
+            )
+        } else {
+            "not bundled for this preset".into()
+        }
     );
     println!(
-        "Normalization     : {}, output_gain={:.4}, contact_ms={:.3}, ref_imp={:.4}",
-        m.normalization.modal_mass,
-        m.normalization.output_gain,
-        m.normalization.default_contact_time_ms,
-        m.normalization.reference_impulse_scale
-    );
-    println!(
-        "Hertz Stick       : mass={:.4} kg, K_base={:.2e}, e={:.2}, v_max={:.2} m/s, exp={:.2}, substeps={}",
+        "Hertz Stick       : mass={:.4} kg, K_base={:.2e}, e={:.2}, v_max={:.2} m/s",
         preset.hertz_stick.stick_mass_kg,
         preset.hertz_stick.contact_stiffness_base,
         preset.hertz_stick.restitution_coeff,
-        preset.hertz_stick.max_impact_velocity_m_s,
-        preset.hertz_stick.velocity_exponent,
-        preset.hertz_stick.substeps
+        preset.hertz_stick.max_impact_velocity_m_s
     );
     println!(
-        "Active Config     : quality={}, strike_model={}, stochastic_enabled={}",
+        "Active Config     : quality={}, stochastic_enabled={}",
         quality.as_str(),
-        quality.default_strike_model().as_str(),
         stoch.enabled
     );
-    if stoch.enabled {
-        println!(
-            "Stochastic Detail : rand={:.2}, A_noise={:.2} ({}/{}), B_var={:.2}, C_drift={:.2} (shared={:.2}), D_givens={:.2} ({}), E_shim={:.2}, wash={:.2}, seeds=({},{},{})",
-            stoch.randomness,
-            stoch.excitation_noise,
-            stoch.noise_color.as_str(),
-            stoch.noise_drive_mode.as_str(),
-            stoch.strike_variation,
-            stoch.modal_drift,
-            stoch.drift_shared_fraction,
-            stoch.modal_diffusion,
-            stoch.givens_mode.as_str(),
-            stoch.shimmer,
-            stoch.wash,
-            stoch.instrument_seed,
-            stoch.performance_seed,
-            stoch.noise_seed
-        );
-    }
     println!(
-        "Implemented (CY6b): light, minimal-hertz, standard, unidirectional, hertz, stochastic A-E, independent OU, Givens, choke"
+        "Implemented (CY6c): light, minimal-hertz, standard, full (SAV), stick, mallet, brush, sizzle, external-audio, hihat, stochastic A-E"
     );
+    println!("Deferred (CY6d/7) : f32/SIMD, wasm32 final, Functone Plugin ABI");
     println!(
-        "Deferred (CY6c)   : full (nonlinear SAV), hihat, sizzle, brush, mallet, external-audio"
-    );
-    println!(
-        "Provenance        : phase={}, model={}, calibration={}, license={}",
-        m.provenance.origin_phase,
-        m.provenance.physical_model,
-        m.provenance.calibration_basis,
-        m.provenance.license_status
-    );
-    println!(
-        "Binary Payload    : {} ({} bytes, sha256={}...)",
-        m.binary_file,
-        sum.binary_bytes,
-        &m.binary_sha256[..16]
+        "Provenance        : phase={}, license={}",
+        m.provenance.origin_phase, m.provenance.license_status
     );
     Ok(())
 }
 
 fn cmd_validate(args: &[String]) -> Result<(), String> {
-    let path = args
+    let path_str = args
         .first()
         .ok_or_else(|| "usage: cymbalium validate <preset_or_mode.json>".to_string())?;
-    let preset = CymbalPreset::load_from_path(&PathBuf::from(path)).map_err(|e| e.to_string())?;
+    let path = PathBuf::from(path_str);
+
+    if is_hihat_preset_file(&path)? {
+        let hh = HiHatPreset::load_from_path(&path).map_err(|e| e.to_string())?;
+        let st = hh.top_bank.validate().map_err(|e| e.to_string())?;
+        let sb = hh.bottom_bank.validate().map_err(|e| e.to_string())?;
+        hh.params.validate().map_err(|e| e.to_string())?;
+        println!(
+            "OK: {} (hihat) | top_modes={} (sha256_ok={}) | bottom_modes={} (sha256_ok={})",
+            hh.preset_id,
+            st.mode_count,
+            st.binary_sha256_verified,
+            sb.mode_count,
+            sb.binary_sha256_verified
+        );
+        return Ok(());
+    }
+
+    let preset = CymbalPreset::load_from_path(&path).map_err(|e| e.to_string())?;
     let sum = preset.active_bank.validate().map_err(|e| e.to_string())?;
     preset.hertz_stick.validate().map_err(|e| e.to_string())?;
     let base_note = if let Some(bb) = &preset.base_bank {
@@ -240,8 +307,18 @@ fn cmd_validate(args: &[String]) -> Result<(), String> {
     } else {
         String::new()
     };
+    let nl_note = if let Some(nl) = &preset.nonlinear_bank {
+        nl.validate_against_mode_bank(&preset.active_bank)
+            .map_err(|e| e.to_string())?;
+        format!(
+            " | sav_nl={} (R={}, sha256_ok=true)",
+            nl.manifest.n_coupled, nl.manifest.strain_rank
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "OK: {} | modes={} | f=[{:.1}, {:.1}] Hz | T60=[{:.3}, {:.3}] s | blocks={} | bytes={} | sha256_verified={}{}",
+        "OK: {} | modes={} | f=[{:.1}, {:.1}] Hz | T60=[{:.3}, {:.3}] s | blocks={} | bytes={} | sha256_verified={}{}{}",
         sum.instrument_id,
         sum.mode_count,
         sum.min_freq_hz,
@@ -251,7 +328,8 @@ fn cmd_validate(args: &[String]) -> Result<(), String> {
         sum.mixing_block_count,
         sum.binary_bytes,
         sum.binary_sha256_verified,
-        base_note
+        base_note,
+        nl_note
     );
     Ok(())
 }
@@ -283,171 +361,474 @@ fn parse_u64_arg(s: &str, flag: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid unsigned integer '{s}' for {flag}"))
 }
 
-struct RenderCommonOpts {
-    mode_path: PathBuf,
-    out_path: PathBuf,
+struct CliRenderFlags {
+    mode_path: Option<PathBuf>,
+    out_path: Option<PathBuf>,
     sample_rate: u32,
     block_size: usize,
     quality: QualityTier,
     strike_model: Option<StrikeModel>,
     stochastic: StochasticConfig,
-    gain_override: Option<f64>,
-    contact_ms_override: Option<f64>,
-    adapt_zones: bool,
-    choke_time_s: Option<f64>,
-    norm_dbfs: Option<f64>,
-    diag_out: Option<PathBuf>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_shared_flag(
-    args: &[String],
-    i: &mut usize,
-    mode_path: &mut Option<PathBuf>,
-    out_path: &mut Option<PathBuf>,
-    sample_rate: &mut u32,
-    block_size: &mut usize,
-    quality: &mut QualityTier,
-    strike_model: &mut Option<StrikeModel>,
-    stochastic: &mut StochasticConfig,
-    base_seed: &mut Option<u64>,
-    inst_seed: &mut Option<u64>,
-    perf_seed: &mut Option<u64>,
-    noise_seed: &mut Option<u64>,
-    gain_override: &mut Option<f64>,
-    contact_ms_override: &mut Option<f64>,
-    adapt_zones: &mut bool,
-    choke_time_s: &mut Option<f64>,
-    norm_dbfs: &mut Option<f64>,
-    diag_out: &mut Option<PathBuf>,
-) -> Result<bool, String> {
-    match args[*i].as_str() {
-        "--mode" | "--preset" => {
-            *mode_path = Some(PathBuf::from(next_val(args, i, &args[*i])?));
-            Ok(true)
-        }
-        "--out" => {
-            *out_path = Some(PathBuf::from(next_val(args, i, "--out")?));
-            Ok(true)
-        }
-        "--sr" => {
-            *sample_rate = parse_u32_arg(next_val(args, i, "--sr")?, "--sr")?;
-            Ok(true)
-        }
-        "--block-size" => {
-            let b = parse_u32_arg(next_val(args, i, "--block-size")?, "--block-size")? as usize;
-            if b == 0 {
-                return Err("--block-size must be >= 1".into());
-            }
-            *block_size = b;
-            Ok(true)
-        }
-        "--quality" => {
-            *quality =
-                QualityTier::parse(next_val(args, i, "--quality")?).map_err(|e| e.to_string())?;
-            Ok(true)
-        }
-        "--strike-model" => {
-            *strike_model = Some(
-                StrikeModel::parse(next_val(args, i, "--strike-model")?)
-                    .map_err(|e| e.to_string())?,
-            );
-            Ok(true)
-        }
-        "--stochastic" => {
-            *stochastic = load_stochastic_spec(next_val(args, i, "--stochastic")?)?;
-            Ok(true)
-        }
-        "--seed" => {
-            *base_seed = Some(parse_u64_arg(next_val(args, i, "--seed")?, "--seed")?);
-            Ok(true)
-        }
-        "--instrument-seed" => {
-            *inst_seed = Some(parse_u64_arg(
-                next_val(args, i, "--instrument-seed")?,
-                "--instrument-seed",
-            )?);
-            Ok(true)
-        }
-        "--performance-seed" => {
-            *perf_seed = Some(parse_u64_arg(
-                next_val(args, i, "--performance-seed")?,
-                "--performance-seed",
-            )?);
-            Ok(true)
-        }
-        "--noise-seed" => {
-            *noise_seed = Some(parse_u64_arg(
-                next_val(args, i, "--noise-seed")?,
-                "--noise-seed",
-            )?);
-            Ok(true)
-        }
-        "--gain" => {
-            *gain_override = Some(parse_f64_arg(next_val(args, i, "--gain")?, "--gain")?);
-            Ok(true)
-        }
-        "--contact-ms" => {
-            *contact_ms_override = Some(parse_f64_arg(
-                next_val(args, i, "--contact-ms")?,
-                "--contact-ms",
-            )?);
-            Ok(true)
-        }
-        "--adapt-zones" => {
-            *adapt_zones = true;
-            Ok(true)
-        }
-        "--choke" => {
-            *choke_time_s = Some(parse_f64_arg(next_val(args, i, "--choke")?, "--choke")?);
-            Ok(true)
-        }
-        "--normalize" => {
-            *norm_dbfs = Some(parse_f64_arg(
-                next_val(args, i, "--normalize")?,
-                "--normalize",
-            )?);
-            Ok(true)
-        }
-        "--dump-diagnostics" => {
-            *diag_out = Some(PathBuf::from(next_val(args, i, "--dump-diagnostics")?));
-            Ok(true)
-        }
-        "--sizzle" | "--brush" | "--mallet" | "--external" | "--hihat" | "--nonlinear" => {
-            let feat = args[*i].trim_start_matches("--");
-            reject_unsupported_feature(feat).map_err(|e| e.to_string())?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-fn apply_seed_overrides(
-    stoch: &mut StochasticConfig,
+    sizzle: SizzleConfig,
+    mallet_spec: Option<String>,
+    mallet_mode: MalletMode,
+    brush_spec: Option<String>,
+    external_wav: Option<PathBuf>,
+    external_r: f64,
+    external_theta: f64,
+    external_gain: f64,
+    external_start: f64,
+    dry_mix: f64,
     base_seed: Option<u64>,
     inst_seed: Option<u64>,
     perf_seed: Option<u64>,
     noise_seed: Option<u64>,
-) {
-    if let Some(b) = base_seed {
-        stoch.instrument_seed = b.wrapping_add(101);
-        stoch.performance_seed = b.wrapping_add(202);
-        stoch.noise_seed = b.wrapping_add(303);
-    }
-    if let Some(s) = inst_seed {
-        stoch.instrument_seed = s;
-    }
-    if let Some(s) = perf_seed {
-        stoch.performance_seed = s;
-    }
-    if let Some(s) = noise_seed {
-        stoch.noise_seed = s;
+    gain_override: Option<f64>,
+    contact_ms_override: Option<f64>,
+    adapt_zones: bool,
+    choke_time_s: Option<f64>,
+    sav_gamma: Option<f64>,
+    chick_char: Option<f64>,
+    open_shimmer: Option<f64>,
+    chick_seed: Option<u64>,
+    gap_mm: Option<f64>,
+    norm_dbfs: Option<f64>,
+    diag_out: Option<PathBuf>,
+}
+
+impl Default for CliRenderFlags {
+    fn default() -> Self {
+        Self {
+            mode_path: None,
+            out_path: None,
+            sample_rate: 48_000,
+            block_size: 512,
+            quality: QualityTier::Light,
+            strike_model: None,
+            stochastic: StochasticConfig::off(),
+            sizzle: SizzleConfig::off(),
+            mallet_spec: None,
+            mallet_mode: MalletMode::Hertz,
+            brush_spec: None,
+            external_wav: None,
+            external_r: 0.62,
+            external_theta: 0.0,
+            external_gain: 1.0,
+            external_start: 0.0,
+            dry_mix: 0.0,
+            base_seed: None,
+            inst_seed: None,
+            perf_seed: None,
+            noise_seed: None,
+            gain_override: None,
+            contact_ms_override: None,
+            adapt_zones: false,
+            choke_time_s: None,
+            sav_gamma: None,
+            chick_char: None,
+            open_shimmer: None,
+            chick_seed: None,
+            gap_mm: None,
+            norm_dbfs: None,
+            diag_out: None,
+        }
     }
 }
 
+impl CliRenderFlags {
+    fn try_parse_shared(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--mode" | "--preset" => {
+                self.mode_path = Some(PathBuf::from(next_val(args, i, &args[*i])?));
+            }
+            "--out" => {
+                self.out_path = Some(PathBuf::from(next_val(args, i, "--out")?));
+            }
+            "--sr" => {
+                self.sample_rate = parse_u32_arg(next_val(args, i, "--sr")?, "--sr")?;
+            }
+            "--block-size" => {
+                let b = parse_u32_arg(next_val(args, i, "--block-size")?, "--block-size")? as usize;
+                if b == 0 {
+                    return Err("--block-size must be >= 1".into());
+                }
+                self.block_size = b;
+            }
+            "--quality" => {
+                self.quality = QualityTier::parse(next_val(args, i, "--quality")?)
+                    .map_err(|e| e.to_string())?;
+            }
+            "--strike-model" => {
+                self.strike_model = Some(
+                    StrikeModel::parse(next_val(args, i, "--strike-model")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--stochastic" => {
+                self.stochastic = load_stochastic_spec(next_val(args, i, "--stochastic")?)?;
+            }
+            "--sizzle" => {
+                self.sizzle = load_sizzle_spec(next_val(args, i, "--sizzle")?)?;
+            }
+            "--mallet" => {
+                self.mallet_spec = Some(next_val(args, i, "--mallet")?.to_string());
+            }
+            "--mallet-mode" => {
+                self.mallet_mode = MalletMode::parse(next_val(args, i, "--mallet-mode")?)
+                    .map_err(|e| e.to_string())?;
+            }
+            "--brush" => {
+                self.brush_spec = Some(next_val(args, i, "--brush")?.to_string());
+            }
+            "--external-wav" => {
+                self.external_wav = Some(PathBuf::from(next_val(args, i, "--external-wav")?));
+            }
+            "--external-r" => {
+                self.external_r =
+                    parse_f64_arg(next_val(args, i, "--external-r")?, "--external-r")?;
+            }
+            "--external-theta" => {
+                self.external_theta =
+                    parse_f64_arg(next_val(args, i, "--external-theta")?, "--external-theta")?;
+            }
+            "--external-gain" => {
+                self.external_gain =
+                    parse_f64_arg(next_val(args, i, "--external-gain")?, "--external-gain")?;
+            }
+            "--external-start" => {
+                self.external_start =
+                    parse_f64_arg(next_val(args, i, "--external-start")?, "--external-start")?;
+            }
+            "--dry-mix" => {
+                self.dry_mix = parse_f64_arg(next_val(args, i, "--dry-mix")?, "--dry-mix")?;
+            }
+            "--seed" => {
+                self.base_seed = Some(parse_u64_arg(next_val(args, i, "--seed")?, "--seed")?);
+            }
+            "--instrument-seed" => {
+                self.inst_seed = Some(parse_u64_arg(
+                    next_val(args, i, "--instrument-seed")?,
+                    "--instrument-seed",
+                )?);
+            }
+            "--performance-seed" => {
+                self.perf_seed = Some(parse_u64_arg(
+                    next_val(args, i, "--performance-seed")?,
+                    "--performance-seed",
+                )?);
+            }
+            "--noise-seed" => {
+                self.noise_seed = Some(parse_u64_arg(
+                    next_val(args, i, "--noise-seed")?,
+                    "--noise-seed",
+                )?);
+            }
+            "--gain" => {
+                self.gain_override = Some(parse_f64_arg(next_val(args, i, "--gain")?, "--gain")?);
+            }
+            "--contact-ms" => {
+                self.contact_ms_override = Some(parse_f64_arg(
+                    next_val(args, i, "--contact-ms")?,
+                    "--contact-ms",
+                )?);
+            }
+            "--adapt-zones" => {
+                self.adapt_zones = true;
+            }
+            "--choke" => {
+                self.choke_time_s = Some(parse_f64_arg(next_val(args, i, "--choke")?, "--choke")?);
+            }
+            "--sav-gamma" => {
+                self.sav_gamma = Some(parse_f64_arg(
+                    next_val(args, i, "--sav-gamma")?,
+                    "--sav-gamma",
+                )?);
+            }
+            "--chick" => {
+                self.chick_char = Some(parse_f64_arg(next_val(args, i, "--chick")?, "--chick")?);
+            }
+            "--open-shimmer" => {
+                self.open_shimmer = Some(parse_f64_arg(
+                    next_val(args, i, "--open-shimmer")?,
+                    "--open-shimmer",
+                )?);
+            }
+            "--chick-seed" => {
+                self.chick_seed = Some(parse_u64_arg(
+                    next_val(args, i, "--chick-seed")?,
+                    "--chick-seed",
+                )?);
+            }
+            "--gap-mm" => {
+                self.gap_mm = Some(parse_f64_arg(next_val(args, i, "--gap-mm")?, "--gap-mm")?);
+            }
+            "--normalize" => {
+                self.norm_dbfs = Some(parse_f64_arg(
+                    next_val(args, i, "--normalize")?,
+                    "--normalize",
+                )?);
+            }
+            "--dump-diagnostics" => {
+                self.diag_out = Some(PathBuf::from(next_val(args, i, "--dump-diagnostics")?));
+            }
+            "--clap" | "--vst3" | "--gui" | "--functone-abi" => {
+                let feat = args[*i].trim_start_matches("--");
+                reject_unsupported_feature(feat).map_err(|e| e.to_string())?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn apply_seeds(&mut self) {
+        if let Some(b) = self.base_seed {
+            self.stochastic.instrument_seed = b.wrapping_add(101);
+            self.stochastic.performance_seed = b.wrapping_add(202);
+            self.stochastic.noise_seed = b.wrapping_add(303);
+        }
+        if let Some(s) = self.inst_seed {
+            self.stochastic.instrument_seed = s;
+        }
+        if let Some(s) = self.perf_seed {
+            self.stochastic.performance_seed = s;
+        }
+        if let Some(s) = self.noise_seed {
+            self.stochastic.noise_seed = s;
+        }
+    }
+}
+
+/// Extended CY6c performance sequence parsed from JSON.
+struct ExtendedSequence {
+    duration_s: Option<f64>,
+    adapt_zones: bool,
+    choke_time_s: Option<f64>,
+    events: Vec<StrikeEvent>,
+    pedal_points: Vec<PedalControlPoint>,
+    brush_gestures: Vec<BrushGesture>,
+    mallet: Option<MalletParams>,
+    brush: Option<BrushParams>,
+    sizzle: Option<SizzleConfig>,
+    stochastic: Option<StochasticConfig>,
+    chick_char: Option<f64>,
+    open_shimmer: Option<f64>,
+    chick_seed: Option<u64>,
+    dry_mix: Option<f64>,
+    external_channels: Vec<(ExternalChannelConfig, Vec<f64>)>,
+}
+
+fn parse_extended_sequence(path: &Path, sr_default: u32) -> Result<ExtendedSequence, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let val = parse_json(&text).map_err(|e| e.to_string())?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+    // Bare array -> plain CY6a/CY6b StrikeEvent list
+    if val.as_array().is_some() {
+        let basic = parse_events_json(&text).map_err(|e| e.to_string())?;
+        return Ok(ExtendedSequence {
+            duration_s: basic.duration_s,
+            adapt_zones: basic.adapt_zones,
+            choke_time_s: None,
+            events: basic.events,
+            pedal_points: Vec::new(),
+            brush_gestures: Vec::new(),
+            mallet: None,
+            brush: None,
+            sizzle: None,
+            stochastic: None,
+            chick_char: None,
+            open_shimmer: None,
+            chick_seed: None,
+            dry_mix: None,
+            external_channels: Vec::new(),
+        });
+    }
+
+    let duration_s = val.opt_f64("duration_s").map_err(|e| e.to_string())?;
+    let adapt_zones = val
+        .opt_bool("adapt_zones")
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    let choke_time_s = val.opt_f64("choke_time_s").map_err(|e| e.to_string())?;
+    let chick_char = val
+        .opt_f64("pedal_chick_character")
+        .map_err(|e| e.to_string())?;
+    let open_shimmer = val.opt_f64("open_shimmer").map_err(|e| e.to_string())?;
+    let chick_seed = val.opt_u64("chick_seed").map_err(|e| e.to_string())?;
+    let dry_mix = val.opt_f64("dry_mix").map_err(|e| e.to_string())?;
+
+    let mallet = match val.get("mallet") {
+        Some(obj) if obj.as_object().is_some() => {
+            Some(MalletParams::from_json(obj).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let brush = match val.get("brush") {
+        Some(obj) if obj.as_object().is_some() => {
+            Some(BrushParams::from_json(obj).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let sizzle = match val.get("sizzle") {
+        Some(obj) if obj.as_object().is_some() => {
+            Some(SizzleConfig::from_json(obj).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    let stochastic = match val.get("stochastic") {
+        Some(obj) if obj.as_object().is_some() => {
+            Some(StochasticConfig::from_json(obj).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+
+    let mut events = Vec::new();
+    if val.get("events").is_some() {
+        let basic = parse_events_json(&text).map_err(|e| e.to_string())?;
+        events.extend(basic.events);
+    }
+
+    // Optional procedural mallet_roll generator block
+    if let Some(roll) = val.get("mallet_roll") {
+        if roll.as_object().is_some() {
+            let start_s = roll
+                .opt_f64("start_s")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.04);
+            let roll_dur = roll
+                .opt_f64("roll_duration_s")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(2.6);
+            let peak_f = roll
+                .opt_f64("peak_time_frac")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.68);
+            let hps = roll
+                .opt_f64("hits_per_sec")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(16.5);
+            let v_min = roll
+                .opt_f64("min_velocity")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.14);
+            let v_pk = roll
+                .opt_f64("peak_velocity")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.88);
+            let v_end = roll
+                .opt_f64("end_velocity")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.10);
+            let rad = roll
+                .opt_f64("radius_norm")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.86);
+            let hard = roll
+                .opt_f64("mallet_hardness")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0.12);
+            let seed = roll
+                .opt_u64("seed")
+                .map_err(|e| e.to_string())?
+                .unwrap_or(5510);
+            events.extend(generate_mallet_roll_events(
+                start_s, roll_dur, peak_f, hps, v_min, v_pk, v_end, rad, hard, seed,
+            ));
+        }
+    }
+
+    let mut pedal_points = Vec::new();
+    if let Some(parr) = val.get("pedal").and_then(JsonValue::as_array) {
+        for item in parr {
+            pedal_points.push(PedalControlPoint::from_json(item).map_err(|e| e.to_string())?);
+        }
+    }
+
+    let mut brush_gestures = Vec::new();
+    if let Some(garr) = val.get("brush_gestures").and_then(JsonValue::as_array) {
+        for item in garr {
+            brush_gestures.push(BrushGesture::from_json(item).map_err(|e| e.to_string())?);
+        }
+    }
+
+    let mut external_channels = Vec::new();
+    if let Some(earr) = val.get("external_channels").and_then(JsonValue::as_array) {
+        for item in earr {
+            let mut ch_cfg = ExternalChannelConfig::from_json(item).map_err(|e| e.to_string())?;
+            let samples = if let Some(wav_rel) =
+                item.opt_str("wav_path").map_err(|e| e.to_string())?
+            {
+                let (s, sr_wav) = wav_io::read_wav_mono_f64(&base_dir.join(wav_rel))?;
+                ch_cfg.sample_rate = sr_wav;
+                s
+            } else if let Some(sig_kind) = item.opt_str("signal").map_err(|e| e.to_string())? {
+                ch_cfg.sample_rate = sr_default;
+                let sig_dur = item
+                    .opt_f64("signal_duration_s")
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(0.5);
+                let seed = item
+                    .opt_u64("seed")
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(5501);
+                match sig_kind {
+                    "impulse" => make_impulse_excitation(sr_default, sig_dur),
+                    "sine_sweep" => {
+                        let f0 = item
+                            .opt_f64("f_start_hz")
+                            .map_err(|e| e.to_string())?
+                            .unwrap_or(120.0);
+                        let f1 = item
+                            .opt_f64("f_end_hz")
+                            .map_err(|e| e.to_string())?
+                            .unwrap_or(10_000.0);
+                        make_sine_sweep_excitation(sr_default, sig_dur, f0, f1)
+                    }
+                    "noise_burst" => {
+                        let flo = item
+                            .opt_f64("f_lo_hz")
+                            .map_err(|e| e.to_string())?
+                            .unwrap_or(1200.0);
+                        let fhi = item
+                            .opt_f64("f_hi_hz")
+                            .map_err(|e| e.to_string())?
+                            .unwrap_or(9000.0);
+                        make_bandlimited_noise_burst(sr_default, sig_dur, flo, fhi, seed)
+                            .map_err(|e| e.to_string())?
+                    }
+                    "percussive" => make_short_percussive_signal(sr_default, sig_dur, seed)
+                        .map_err(|e| e.to_string())?,
+                    "chord" => make_sustained_chord_signal(sr_default, sig_dur),
+                    other => return Err(format!("unknown external synthetic signal '{other}'")),
+                }
+            } else {
+                return Err("external_channels entry must specify 'wav_path' or 'signal'".into());
+            };
+            external_channels.push((ch_cfg, samples));
+        }
+    }
+
+    Ok(ExtendedSequence {
+        duration_s,
+        adapt_zones,
+        choke_time_s,
+        events,
+        pedal_points,
+        brush_gestures,
+        mallet,
+        brush,
+        sizzle,
+        stochastic,
+        chick_char,
+        open_shimmer,
+        chick_seed,
+        dry_mix,
+        external_channels,
+    })
+}
+
 fn cmd_render_hit(args: &[String]) -> Result<(), String> {
-    let mut mode_path: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
+    let mut f = CliRenderFlags::default();
     let mut zone: Option<String> = Some("bow".into());
     let mut r_override: Option<f64> = None;
     let mut theta = 0.0_f64;
@@ -455,45 +836,10 @@ fn cmd_render_hit(args: &[String]) -> Result<(), String> {
     let mut hardness = 0.65_f64;
     let mut time_s = 0.02_f64;
     let mut duration_s = 3.5_f64;
-    let mut sample_rate = 48_000_u32;
-    let mut block_size = 512_usize;
-    let mut quality = QualityTier::Light;
-    let mut strike_model: Option<StrikeModel> = None;
-    let mut stochastic = StochasticConfig::off();
-    let mut base_seed: Option<u64> = None;
-    let mut inst_seed: Option<u64> = None;
-    let mut perf_seed: Option<u64> = None;
-    let mut noise_seed: Option<u64> = None;
-    let mut gain_override: Option<f64> = None;
-    let mut contact_ms_override: Option<f64> = None;
-    let mut adapt_zones = false;
-    let mut choke_time_s: Option<f64> = None;
-    let mut norm_dbfs: Option<f64> = None;
-    let mut diag_out: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
-        if parse_shared_flag(
-            args,
-            &mut i,
-            &mut mode_path,
-            &mut out_path,
-            &mut sample_rate,
-            &mut block_size,
-            &mut quality,
-            &mut strike_model,
-            &mut stochastic,
-            &mut base_seed,
-            &mut inst_seed,
-            &mut perf_seed,
-            &mut noise_seed,
-            &mut gain_override,
-            &mut contact_ms_override,
-            &mut adapt_zones,
-            &mut choke_time_s,
-            &mut norm_dbfs,
-            &mut diag_out,
-        )? {
+        if f.try_parse_shared(args, &mut i)? {
             i += 1;
             continue;
         }
@@ -516,24 +862,7 @@ fn cmd_render_hit(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    apply_seed_overrides(&mut stochastic, base_seed, inst_seed, perf_seed, noise_seed);
-
-    let opts = RenderCommonOpts {
-        mode_path: mode_path.ok_or_else(|| "missing required --mode <path>".to_string())?,
-        out_path: out_path.ok_or_else(|| "missing required --out <wav>".to_string())?,
-        sample_rate,
-        block_size,
-        quality,
-        strike_model,
-        stochastic,
-        gain_override,
-        contact_ms_override,
-        adapt_zones,
-        choke_time_s,
-        norm_dbfs,
-        diag_out,
-    };
-
+    f.apply_seeds();
     let ev = match r_override {
         Some(r) => StrikeEvent::new(time_s, r, theta, velocity, hardness, None)
             .map_err(|e| e.to_string())?,
@@ -547,53 +876,23 @@ fn cmd_render_hit(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?,
     };
 
-    run_render(&opts, &[ev], duration_s)
+    let pedal_pts = if let Some(g) = f.gap_mm {
+        vec![PedalControlPoint::new(0.0, g).map_err(|e| e.to_string())?]
+    } else {
+        Vec::new()
+    };
+
+    execute_render(&f, &[ev], &pedal_pts, &[], &[], duration_s)
 }
 
 fn cmd_render_events(args: &[String]) -> Result<(), String> {
-    let mut mode_path: Option<PathBuf> = None;
+    let mut f = CliRenderFlags::default();
     let mut events_path: Option<PathBuf> = None;
-    let mut out_path: Option<PathBuf> = None;
     let mut duration_override: Option<f64> = None;
-    let mut sample_rate = 48_000_u32;
-    let mut block_size = 512_usize;
-    let mut quality = QualityTier::Light;
-    let mut strike_model: Option<StrikeModel> = None;
-    let mut stochastic = StochasticConfig::off();
-    let mut base_seed: Option<u64> = None;
-    let mut inst_seed: Option<u64> = None;
-    let mut perf_seed: Option<u64> = None;
-    let mut noise_seed: Option<u64> = None;
-    let mut gain_override: Option<f64> = None;
-    let mut contact_ms_override: Option<f64> = None;
-    let mut adapt_zones_flag = false;
-    let mut choke_time_s: Option<f64> = None;
-    let mut norm_dbfs: Option<f64> = None;
-    let mut diag_out: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
-        if parse_shared_flag(
-            args,
-            &mut i,
-            &mut mode_path,
-            &mut out_path,
-            &mut sample_rate,
-            &mut block_size,
-            &mut quality,
-            &mut strike_model,
-            &mut stochastic,
-            &mut base_seed,
-            &mut inst_seed,
-            &mut perf_seed,
-            &mut noise_seed,
-            &mut gain_override,
-            &mut contact_ms_override,
-            &mut adapt_zones_flag,
-            &mut choke_time_s,
-            &mut norm_dbfs,
-            &mut diag_out,
-        )? {
+        if f.try_parse_shared(args, &mut i)? {
             i += 1;
             continue;
         }
@@ -611,105 +910,266 @@ fn cmd_render_events(args: &[String]) -> Result<(), String> {
     }
 
     let events_path = events_path.ok_or_else(|| "missing required --events <json>".to_string())?;
-    let ev_text = fs::read_to_string(&events_path).map_err(|e| e.to_string())?;
-    let parsed = parse_events_json(&ev_text).map_err(|e| e.to_string())?;
-    let last_t = parsed
+    let seq = parse_extended_sequence(&events_path, f.sample_rate)?;
+
+    if !f.stochastic.enabled {
+        if let Some(sc) = seq.stochastic {
+            f.stochastic = sc;
+        }
+    }
+    if !f.sizzle.is_active() {
+        if let Some(sz) = seq.sizzle {
+            f.sizzle = sz;
+        }
+    }
+    if f.choke_time_s.is_none() {
+        f.choke_time_s = seq.choke_time_s;
+    }
+    if f.chick_char.is_none() {
+        f.chick_char = seq.chick_char;
+    }
+    if f.open_shimmer.is_none() {
+        f.open_shimmer = seq.open_shimmer;
+    }
+    if f.chick_seed.is_none() {
+        f.chick_seed = seq.chick_seed;
+    }
+    if f.dry_mix == 0.0 {
+        if let Some(dm) = seq.dry_mix {
+            f.dry_mix = dm;
+        }
+    }
+    f.adapt_zones = f.adapt_zones || seq.adapt_zones;
+    f.apply_seeds();
+
+    let last_t = seq
         .events
         .iter()
         .map(|e| e.time_s)
+        .chain(seq.brush_gestures.iter().map(|g| g.start_s + g.duration_s))
+        .chain(seq.pedal_points.iter().map(|p| p.time_s))
         .fold(0.0_f64, f64::max);
-    let duration_s = duration_override
-        .or(parsed.duration_s)
-        .unwrap_or(last_t + 3.5);
-    let adapt_zones = adapt_zones_flag || parsed.adapt_zones;
+    let duration_s = duration_override.or(seq.duration_s).unwrap_or(last_t + 3.5);
 
-    apply_seed_overrides(&mut stochastic, base_seed, inst_seed, perf_seed, noise_seed);
+    // Override mallet / brush from JSON if not set on CLI
+    let mut mallet_override = seq.mallet;
+    if let Some(spec) = &f.mallet_spec {
+        mallet_override = Some(load_mallet_spec(spec, f.mallet_mode)?);
+    }
+    let mut brush_override = seq.brush;
+    if let Some(spec) = &f.brush_spec {
+        brush_override = Some(load_brush_spec(spec)?);
+    }
 
-    let opts = RenderCommonOpts {
-        mode_path: mode_path.ok_or_else(|| "missing required --mode <path>".to_string())?,
-        out_path: out_path.ok_or_else(|| "missing required --out <wav>".to_string())?,
-        sample_rate,
-        block_size,
-        quality,
-        strike_model,
-        stochastic,
-        gain_override,
-        contact_ms_override,
-        adapt_zones,
-        choke_time_s,
-        norm_dbfs,
-        diag_out,
-    };
-
-    run_render(&opts, &parsed.events, duration_s)
+    execute_render_full(
+        &f,
+        &seq.events,
+        &seq.pedal_points,
+        &seq.brush_gestures,
+        &seq.external_channels,
+        mallet_override,
+        brush_override,
+        duration_s,
+    )
 }
 
-fn run_render(
-    opts: &RenderCommonOpts,
+fn execute_render(
+    f: &CliRenderFlags,
     events: &[StrikeEvent],
+    pedal_points: &[PedalControlPoint],
+    brush_gestures: &[BrushGesture],
+    ext_channels: &[(ExternalChannelConfig, Vec<f64>)],
     duration_s: f64,
 ) -> Result<(), String> {
-    let preset = CymbalPreset::load_from_path(&opts.mode_path).map_err(|e| e.to_string())?;
-    let mut cfg = CymbalEngineConfig::new(opts.sample_rate, opts.quality);
-    cfg.strike_model = opts.strike_model;
-    cfg.stochastic = opts.stochastic.clone();
-    cfg.output_gain_override = opts.gain_override;
-    cfg.contact_time_ms_override = opts.contact_ms_override;
-    cfg.adapt_zones = opts.adapt_zones;
-    cfg.choke_time_s = opts.choke_time_s;
+    let mallet = match &f.mallet_spec {
+        Some(s) => Some(load_mallet_spec(s, f.mallet_mode)?),
+        None => None,
+    };
+    let brush = match &f.brush_spec {
+        Some(s) => Some(load_brush_spec(s)?),
+        None => None,
+    };
+    execute_render_full(
+        f,
+        events,
+        pedal_points,
+        brush_gestures,
+        ext_channels,
+        mallet,
+        brush,
+        duration_s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_render_full(
+    f: &CliRenderFlags,
+    events: &[StrikeEvent],
+    pedal_points: &[PedalControlPoint],
+    brush_gestures: &[BrushGesture],
+    ext_channels: &[(ExternalChannelConfig, Vec<f64>)],
+    mallet: Option<MalletParams>,
+    brush: Option<BrushParams>,
+    duration_s: f64,
+) -> Result<(), String> {
+    let mode_path = f
+        .mode_path
+        .as_ref()
+        .ok_or_else(|| "missing required --mode <path>".to_string())?;
+    let out_path = f
+        .out_path
+        .as_ref()
+        .ok_or_else(|| "missing required --out <wav>".to_string())?;
+
+    let n_samples = (duration_s * (f.sample_rate as f64)).round_ties_even() as usize;
+
+    // Auto-dispatch Dual-Shell Hi-Hat vs Single-Shell Cymbal
+    if is_hihat_preset_file(mode_path)? {
+        if f.quality == QualityTier::Full {
+            return Err(
+                "quality 'full' nonlinear SAV is not applicable to Dual-Shell Hi-Hat".into(),
+            );
+        }
+        let hh_preset = HiHatPreset::load_from_path(mode_path).map_err(|e| e.to_string())?;
+        let mut hh_cfg = HiHatConfig::new(f.sample_rate);
+        hh_cfg.pedal_chick_character = f
+            .chick_char
+            .unwrap_or(hh_preset.params.default_pedal_chick_character);
+        hh_cfg.open_shimmer = f
+            .open_shimmer
+            .unwrap_or(hh_preset.params.default_open_shimmer);
+        if let Some(sd) = f.chick_seed {
+            hh_cfg.chick_seed = sd;
+        }
+        hh_cfg.choke_time_s = f.choke_time_s;
+        hh_cfg.output_gain_override = f.gain_override;
+
+        let mut eng = HiHatEngine::new(&hh_preset, hh_cfg).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        eng.set_pedal_trajectory(pedal_points)
+            .map_err(|e| e.to_string())?;
+        eng.schedule_strikes(events).map_err(|e| e.to_string())?;
+        if !brush_gestures.is_empty() {
+            let bp = brush.unwrap_or_else(BrushParams::hihat_default);
+            eng.set_brush_gestures(bp, brush_gestures)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut audio = vec![0.0_f64; n_samples];
+        let mut pos = 0;
+        while pos < n_samples {
+            let end = (pos + f.block_size).min(n_samples);
+            eng.render_block(&mut audio[pos..end]);
+            pos = end;
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        write_wav_pcm24_mono(out_path, &audio, f.sample_rate).map_err(|e| e.to_string())?;
+        let stats = compute_audio_stats(&audio);
+        let rtf = if duration_s > 0.0 {
+            elapsed_s / duration_s
+        } else {
+            0.0
+        };
+        maybe_write_normalized(out_path, &audio, f.sample_rate, f.norm_dbfs)?;
+        if let Some(dp) = &f.diag_out {
+            write_hihat_diagnostics_json(dp, &hh_preset.preset_id, &eng, elapsed_s, rtf, &stats)?;
+        }
+        println!(
+            "Rendered {} | id={} (hihat) | modes={}+{} | sr={} Hz | dur={:.3} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | rim_impacts={} | chicks={}",
+            out_path.display(),
+            hh_preset.preset_id,
+            eng.top_mode_count(),
+            eng.bottom_mode_count(),
+            f.sample_rate,
+            duration_s,
+            elapsed_s,
+            rtf,
+            stats.peak_dbfs,
+            stats.rms_dbfs,
+            eng.diagnostics().total_rim_impacts,
+            eng.diagnostics().chick_events_detected
+        );
+        return Ok(());
+    }
+
+    // Single-Shell Cymbal (Ride / Crash / Plate)
+    let preset = CymbalPreset::load_from_path(mode_path).map_err(|e| e.to_string())?;
+    let mut cfg = CymbalEngineConfig::new(f.sample_rate, f.quality);
+    cfg.strike_model = f.strike_model;
+    cfg.stochastic = f.stochastic.clone();
+    cfg.sizzle = f.sizzle.clone();
+    cfg.mallet = mallet;
+    cfg.brush = brush.clone();
+    cfg.dry_mix = f.dry_mix;
+    cfg.output_gain_override = f.gain_override;
+    cfg.contact_time_ms_override = f.contact_ms_override;
+    cfg.adapt_zones = f.adapt_zones;
+    cfg.choke_time_s = f.choke_time_s;
+    cfg.sav_relaxation_override = f.sav_gamma;
 
     let mut engine = CymbalEngine::new(&preset, cfg).map_err(|e| e.to_string())?;
 
     let t0 = Instant::now();
     engine.schedule_strikes(events).map_err(|e| e.to_string())?;
-    let n_samples = (duration_s * (opts.sample_rate as f64)).round_ties_even() as usize;
+    if !brush_gestures.is_empty() {
+        let bp = brush.unwrap_or_else(BrushParams::ride_v2);
+        engine
+            .schedule_brush_gestures(bp, brush_gestures)
+            .map_err(|e| e.to_string())?;
+    }
+    for (ch_cfg, samples) in ext_channels {
+        engine
+            .schedule_external_channel(ch_cfg, samples)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(wav_p) = &f.external_wav {
+        let (samples, sr_wav) = wav_io::read_wav_mono_f64(wav_p)?;
+        let ext_cfg = ExternalChannelConfig {
+            sample_rate: sr_wav,
+            radius_norm: f.external_r,
+            angle_rad: f.external_theta,
+            gain: f.external_gain,
+            start_time_s: f.external_start,
+            ..ExternalChannelConfig::default()
+        };
+        engine
+            .schedule_external_channel(&ext_cfg, &samples)
+            .map_err(|e| e.to_string())?;
+    }
+
     let mut audio = vec![0.0_f64; n_samples];
     let mut pos = 0;
     while pos < n_samples {
-        let end = (pos + opts.block_size).min(n_samples);
+        let end = (pos + f.block_size).min(n_samples);
         engine.render_block(&mut audio[pos..end]);
         pos = end;
     }
+    engine.finalize_open_contacts();
     let elapsed_s = t0.elapsed().as_secs_f64();
 
-    write_wav_pcm24_mono(&opts.out_path, &audio, opts.sample_rate).map_err(|e| e.to_string())?;
+    write_wav_pcm24_mono(out_path, &audio, f.sample_rate).map_err(|e| e.to_string())?;
     let stats = compute_audio_stats(&audio);
     let rtf = if duration_s > 0.0 {
         elapsed_s / duration_s
     } else {
         0.0
     };
-
-    if let Some(target_db) = opts.norm_dbfs {
-        let stem = opts
-            .out_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("out");
-        let norm_path = opts
-            .out_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("normalized")
-            .join(format!("{stem}_norm_{target_db:.0}dBFS.wav"));
-        let norm = normalize_audio(&audio, target_db);
-        write_wav_pcm24_mono(&norm_path, &norm, opts.sample_rate).map_err(|e| e.to_string())?;
-    }
-
-    if let Some(diag_path) = &opts.diag_out {
-        write_diagnostics_json(diag_path, &engine, elapsed_s, rtf, &stats)?;
+    maybe_write_normalized(out_path, &audio, f.sample_rate, f.norm_dbfs)?;
+    if let Some(dp) = &f.diag_out {
+        write_diagnostics_json(dp, &engine, elapsed_s, rtf, &stats)?;
     }
 
     println!(
-        "Rendered {} | id={} | quality={} | strike={} | stoch={} | modes={} (muted={}) | sr={} Hz | dur={:.3} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | clipped={}",
-        opts.out_path.display(),
+        "Rendered {} | id={} | quality={} | strike={} | stoch={} | sizzle={} | modes={} (muted={}) | sr={} Hz | dur={:.3} s | time={:.4} s | RTF={:.4}x | peak={:.2} dBFS | rms={:.2} dBFS | clipped={}",
+        out_path.display(),
         engine.bank().manifest.instrument_id,
         engine.quality().as_str(),
         engine.strike_model().as_str(),
-        if opts.stochastic.enabled { "on" } else { "off" },
+        if f.stochastic.enabled { "on" } else { "off" },
+        if f.sizzle.is_active() { "on" } else { "off" },
         engine.active_mode_count(),
         engine.muted_above_nyquist(),
-        opts.sample_rate,
+        f.sample_rate,
         duration_s,
         elapsed_s,
         rtf,
@@ -720,19 +1180,78 @@ fn run_render(
     Ok(())
 }
 
-fn write_diagnostics_json(
-    path: &Path,
-    engine: &CymbalEngine,
-    elapsed_s: f64,
-    rtf: f64,
-    stats: &cymbalium_core::AudioStats,
+fn maybe_write_normalized(
+    out_path: &Path,
+    audio: &[f64],
+    sample_rate: u32,
+    norm_dbfs: Option<f64>,
 ) -> Result<(), String> {
+    if let Some(target_db) = norm_dbfs {
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("out");
+        let norm_path = out_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("normalized")
+            .join(format!("{stem}_norm_{target_db:.0}dBFS.wav"));
+        let norm = normalize_audio(audio, target_db);
+        write_wav_pcm24_mono(&norm_path, &norm, sample_rate).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn atomic_write_text(path: &Path, s: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, s).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_hihat_diagnostics_json(
+    path: &Path,
+    preset_id: &str,
+    eng: &HiHatEngine,
+    elapsed_s: f64,
+    rtf: f64,
+    stats: &AudioStats,
+) -> Result<(), String> {
+    let d = eng.diagnostics();
+    let s = format!(
+        "{{\n  \"instrument_id\": \"{preset_id}\",\n  \"family\": \"hihat\",\n  \"render_time_s\": {elapsed_s:.6},\n  \"rtf\": {rtf:.6},\n  \"peak\": {:.9},\n  \"rms\": {:.9},\n  \"all_finite\": {},\n  \"clipped\": {},\n  \"hihat\": {{\n    \"min_stick_force_n\": {:.6},\n    \"min_rim_force_n\": {:.6},\n    \"peak_stick_force_n\": {:.4},\n    \"peak_rim_force_n\": {:.4},\n    \"total_rim_impacts\": {},\n    \"chick_events_detected\": {},\n    \"pedal_chick_character\": {:.3},\n    \"total_rim_impulse_ns\": {:.6},\n    \"total_stick_impulse_ns\": {:.6}\n  }}\n}}\n",
+        stats.peak,
+        stats.rms,
+        stats.all_finite,
+        stats.clipped,
+        d.min_stick_force_n,
+        d.min_rim_force_n,
+        d.peak_stick_force_n,
+        d.peak_rim_force_n,
+        d.total_rim_impacts,
+        d.chick_events_detected,
+        d.pedal_chick_character,
+        d.total_rim_impulse_ns,
+        d.total_stick_impulse_ns
+    );
+    atomic_write_text(path, &s)
+}
+
+fn write_diagnostics_json(
+    path: &Path,
+    engine: &CymbalEngine,
+    elapsed_s: f64,
+    rtf: f64,
+    stats: &AudioStats,
+) -> Result<(), String> {
     let sd = engine.stochastic_diagnostics();
+    let sz = engine.sizzle_diagnostics();
+    let br = engine.brush_diagnostics();
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!(
@@ -747,35 +1266,58 @@ fn write_diagnostics_json(
         "  \"strike_model\": \"{}\",\n",
         engine.strike_model().as_str()
     ));
-    s.push_str(&format!("  \"render_time_s\": {:.6},\n", elapsed_s));
-    s.push_str(&format!("  \"rtf\": {:.6},\n", rtf));
+    s.push_str(&format!("  \"render_time_s\": {elapsed_s:.6},\n"));
+    s.push_str(&format!("  \"rtf\": {rtf:.6},\n"));
     s.push_str(&format!("  \"peak\": {:.9},\n", stats.peak));
     s.push_str(&format!("  \"rms\": {:.9},\n", stats.rms));
     s.push_str(&format!("  \"all_finite\": {},\n", stats.all_finite));
     s.push_str(&format!("  \"clipped\": {},\n", stats.clipped));
-    s.push_str("  \"stochastic\": {\n");
-    s.push_str(&format!("    \"enabled\": {},\n", sd.enabled));
     s.push_str(&format!(
-        "    \"added_excitation_energy_ratio\": {:.6},\n",
-        sd.added_excitation_energy_ratio
-    ));
-    s.push_str(&format!(
-        "    \"direct_noise_rms_ratio\": {:.6},\n",
-        sd.direct_noise_rms_ratio
-    ));
-    s.push_str(&format!(
-        "    \"mean_effective_mode_count\": {:.2},\n",
-        sd.mean_effective_mode_count
-    ));
-    s.push_str(&format!(
-        "    \"max_givens_rel_norm_err\": {:.3e},\n",
-        sd.max_givens_rel_norm_err
-    ));
-    s.push_str(&format!(
-        "    \"max_givens_rel_energy_err\": {:.3e}\n",
+        "  \"stochastic\": {{\"enabled\": {}, \"added_excitation_energy_ratio\": {:.6}, \"direct_noise_rms_ratio\": {:.6}, \"mean_effective_mode_count\": {:.2}, \"max_givens_rel_norm_err\": {:.3e}, \"max_givens_rel_energy_err\": {:.3e}}},\n",
+        sd.enabled,
+        sd.added_excitation_energy_ratio,
+        sd.direct_noise_rms_ratio,
+        sd.mean_effective_mode_count,
+        sd.max_givens_rel_norm_err,
         sd.max_givens_rel_energy_err
     ));
-    s.push_str("  },\n");
+    s.push_str(&format!(
+        "  \"sizzle\": {{\"enabled\": {}, \"sizzle_type\": \"{}\", \"sizzle_mode\": \"{}\", \"total_collisions\": {}, \"passive_damping_1_s\": {:.4}, \"re_excite_energy\": {:.6}, \"sizzle_direct_rms_ratio\": {:.6}}},\n",
+        sz.enabled,
+        sz.sizzle_type,
+        sz.sizzle_mode,
+        sz.total_collisions,
+        sz.passive_damping_1_s,
+        sz.re_excite_energy,
+        sz.sizzle_direct_rms_ratio
+    ));
+    s.push_str(&format!(
+        "  \"brush\": {{\"num_gestures\": {}, \"num_micro_impacts\": {}, \"direct_scrape_rms_ratio\": {:.6}}},\n",
+        br.num_gestures, br.num_micro_impacts, br.direct_scrape_rms_ratio
+    ));
+    if let Some(sav) = engine.sav_diagnostics() {
+        s.push_str(&format!(
+            "  \"sav\": {{\"n_coupled\": {}, \"strain_rank\": {}, \"oversample\": {}, \"relaxation_factor\": {:.4}, \"exact_damped_prewarp\": {}, \"max_modified_energy_balance_err\": {:.3e}, \"rel_modified_energy_balance_err\": {:.3e}, \"max_aux_consistency_err_j\": {:.3e}, \"final_modified_energy_j\": {:.6e}, \"final_physical_energy_j\": {:.6e}, \"cum_work_j\": {:.6e}, \"cum_damping_j\": {:.6e}, \"peak_energy_j\": {:.6e}, \"peak_v_nl_ratio\": {:.6}, \"sav_min_arg\": {:.6}, \"sav_guard_triggered\": {}}},\n",
+            sav.n_coupled,
+            sav.strain_rank,
+            sav.oversample,
+            sav.relaxation_factor,
+            sav.exact_damped_prewarp,
+            sav.max_modified_energy_balance_err,
+            sav.rel_modified_energy_balance_err,
+            sav.max_aux_consistency_err_j,
+            sav.final_modified_energy_j,
+            sav.final_physical_energy_j,
+            sav.cum_work_j,
+            sav.cum_damping_j,
+            sav.peak_energy_j,
+            sav.peak_v_nl_ratio,
+            sav.sav_min_arg,
+            sav.sav_guard_triggered
+        ));
+    } else {
+        s.push_str("  \"sav\": null,\n");
+    }
     s.push_str("  \"stick_diagnostics\": [\n");
     let diags = engine.stick_diagnostics();
     for (i, d) in diags.iter().enumerate() {
@@ -803,11 +1345,7 @@ fn write_diagnostics_json(
     }
     s.push_str("  ]\n");
     s.push_str("}\n");
-
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, s).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    atomic_write_text(path, &s)
 }
 
 fn cmd_prng_vectors(args: &[String]) -> Result<(), String> {

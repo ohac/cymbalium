@@ -17,6 +17,20 @@ pub const DOMAIN_NOISE_EXCITATION: u64 = 0x2020_3030_4040_5050;
 pub const DOMAIN_GIVENS_DIFFUSION: u64 = 0x3030_4040_5050_6060;
 /// Domain tag for Mechanism E direct metallic shimmer (`noise_seed`).
 pub const DOMAIN_DIRECT_SHIMMER: u64 = 0x4040_5050_6060_7070;
+/// Domain tag for Hi-Hat improved Pedal Chick progressive exciter (`chick_seed`).
+pub const DOMAIN_HIHAT_CHICK: u64 = 0x5050_6060_7070_8080;
+/// Domain tag for Hi-Hat Open Shimmer diffusion & HF shimmer (`chick_seed`).
+pub const DOMAIN_HIHAT_OPEN_SHIM: u64 = 0x6060_7070_8080_9090;
+/// Domain tag for Brush multi-point friction noise (`brush.seed`).
+pub const DOMAIN_BRUSH_FRICTION: u64 = 0x7070_8080_9090_A0A0;
+/// Domain tag for Brush direct metallic scrape noise (`brush.seed`).
+pub const DOMAIN_BRUSH_SCRAPE: u64 = 0x8080_9090_A0A0_B0B0;
+/// Domain tag for Brush modal drift (`brush.seed`).
+pub const DOMAIN_BRUSH_DRIFT: u64 = 0x9090_A0A0_B0B0_C0C0;
+/// Domain tag for Sizzle continuous noise bed (`sizzle.seed`).
+pub const DOMAIN_SIZZLE_NOISE: u64 = 0xA0A0_B0B0_C0C0_D0D0;
+/// Domain tag for Sizzle metallic micro-collision carrier (`sizzle.seed`).
+pub const DOMAIN_SIZZLE_PING: u64 = 0xB0B0_C0C0_D0D0_E0E0;
 
 const INV_2_POW_53: f64 = 1.0 / ((1u64 << 53) as f64);
 

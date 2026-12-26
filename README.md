@@ -6,15 +6,15 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 
 - **Zero external crate dependencies** in `cymbalium-core` and `cymbalium-cli` (`std` only)
 - **Zero `unsafe` code** (`unsafe_code = "forbid"` workspace-wide)
-- **Functone-agnostic core**: `cymbalium-core` has no dependency on DAW-specific types, ABI, or Q4.28 audio encoding (future `cymbalium-functone` will live as an independent adapter crate in CY7)
-- **Offline precomputation / lightweight runtime split**: FEM eigenmodes, acoustic radiation, damping, and virtual hammering are precomputed offline in `cymbal-lab` and exported to the versioned `CMYM` v1 binary+JSON format.
+- **Functone-agnostic core**: `cymbalium-core` has no dependency on DAW-specific types, ABI, Q4.28 audio encoding, or file I/O (future `cymbalium-functone` will live as an independent adapter crate in CY7)
+- **Offline precomputation / lightweight runtime split**: FEM eigenmodes, acoustic radiation, damping, virtual hammering, and optional von Kármán membrane strain tensors are precomputed offline in `cymbal-lab` and exported to the versioned `CMYM` v1 and `CMYN` v1 binary+JSON formats.
 
 ## Roadmap
 
-- **CY6a (Complete)**: Rust Workspace, NixOS `flake.nix`, `CMYM` v1 mode format & exporter, `f64` scalar linear ZOH modal resonator, unidirectional strike excitation, minimal CLI, exact Python numerical comparison, licensing & provenance audit
-- **CY6b (Complete)**: Bidirectional Hertz + Lankarani–Nikravesh stick contact, `SplitMix64` / `Xoshiro256++` PRNG contract, Stochastic DSP A–E + Independent OU Modal Drift + Givens energy-canonical option, separated Preset × Quality (`light` / `minimal-hertz` / `standard`), 9 Ride/Crash/Plate presets (16 mode banks), hardened input validation, Python vs Rust verification & benchmarks ([docs/CY6b-results.md](docs/CY6b-results.md))
-- **CY6c (Next)**: Dual-Shell Hi-Hat + improved Pedal Chick, Brush / Mallet exciters, Rivet / Chain Sizzle, External Audio Excitation, optional Full nonlinear SAV
-- **CY6d**: `f32` / SIMD optimization, Native & `wasm32` targets, benchmarks, final numerical contract verification
+- **CY6a (Complete)**: Rust Workspace, NixOS `flake.nix`, `CMYM` v1 mode format & exporter, `f64` scalar linear ZOH modal resonator, unidirectional strike excitation, minimal CLI, exact Python numerical comparison, licensing & provenance audit ([docs/CY6a-results.md](docs/CY6a-results.md))
+- **CY6b (Complete — 10/10 user listening)**: Bidirectional Hertz + Lankarani–Nikravesh stick contact, `SplitMix64` / `Xoshiro256++` PRNG contract, Stochastic DSP A–E + Independent OU Modal Drift + Givens energy-canonical option, separated Preset × Quality (`light` / `minimal-hertz` / `standard`), 9 Ride/Crash/Plate presets (16 mode banks), hardened input validation ([docs/CY6b-results.md](docs/CY6b-results.md), [docs/CY6b-listening-notes.md](docs/CY6b-listening-notes.md))
+- **CY6c (Complete — pending user listening)**: Dual-Shell 14" Hi-Hat + improved CY5.5 Pedal Chick (with CY5 legacy compatibility) + Open Shimmer + Choke, Mallet (`Hertz` & `SmoothPulse`, Roll/Swell), Brush (`Tap`/`Slap`/`Sweep`/`Scrape`/`Swirl`, `ride_v2`/`ride_v1`/`hihat`), Rivet & Chain Sizzle (`Noise`/`Stochastic`/`Hybrid`), pure sample-buffer External Audio Excitation (+ CLI WAV input & Resonator Effect), optional Full Nonlinear SAV (`CMYN` v1) ([docs/CY6c-results.md](docs/CY6c-results.md))
+- **CY6d (Next)**: `f32` / SIMD optimization, Native & `wasm32` targets, benchmarks, final numerical contract verification against CY6c `f64` reference
 - **CY7**: Functone WASM Plugin adapter crate
 
 ## Repository Layout
@@ -25,11 +25,13 @@ cymbalium/
   flake.nix                 # NixOS devShell & package build (load-limited defaults)
   LICENSE                   # MIT License (see docs/licensing-and-provenance.md for asset review)
   crates/
-    cymbalium-core/         # Core DSP engine (zero deps, zero unsafe)
-    cymbalium-cli/          # CLI: info, validate, render-hit, render-events
-  assets/modes/             # Versioned CMYM v1 mode banks (active + *_base for Minimal-Hertz)
-  presets/                  # 9 user-facing presets (Ride, Crash, CY1 32/128 Plate)
-  examples/                 # Sample JSON strike event sequences & stochastic configs
+    cymbalium-core/         # Core DSP engine (zero deps, zero unsafe, zero file I/O in DSP)
+    cymbalium-cli/          # CLI: info, validate, render-hit, render-events, prng-vectors (+ WAV reader)
+  assets/
+    modes/                  # Versioned CMYM v1 mode banks (Ride, Crash, Plate, Hi-Hat Top/Bottom)
+    nonlinear/              # Versioned CMYN v1 SAV coupling banks (48 coupled modes, rank-20 SVD)
+  presets/                  # 10 user-facing presets (Ride, Crash, 14" Hi-Hat Pair, CY1 32/128 Plate)
+  examples/                 # Sample JSON sequences (Ride, Crash, Hi-Hat, Mallet, Brush, External)
   tools/                    # Python export & Python-vs-Rust verification/benchmark scripts
   benchmarks/               # Benchmark notes & future CY6d micro-benchmarks
   docs/
@@ -38,6 +40,8 @@ cymbalium/
     licensing-and-provenance.md  # License audit & pre-publication checklist
     CY6a-results.md         # CY6a numerical verification & performance report
     CY6b-results.md         # CY6b Hertz contact, stochastic DSP, & benchmark report
+    CY6b-listening-notes.md # CY6b user listening record (10/10 良い)
+    CY6c-results.md         # CY6c Hi-Hat, Exciters, Sizzle, External, SAV report & benchmarks
 ```
 
 ## Quick Start (Linux / NixOS)
@@ -52,21 +56,37 @@ CARGO_BUILD_JOBS=2 nice -n 15 cargo clippy --workspace --all-targets -- -D warni
 CARGO_BUILD_JOBS=2 nice -n 15 cargo test --workspace
 CARGO_BUILD_JOBS=2 nice -n 15 cargo build --release
 
-# Inspect & validate a preset (including quality & stochastic configuration)
+# Inspect & validate presets (Single-Shell or Dual-Shell Hi-Hat)
 ./target/release/cymbalium info presets/cy4_natural_ride.json --quality standard --stochastic medium
-./target/release/cymbalium validate presets/cy4_natural_ride.json
+./target/release/cymbalium info presets/cy5_hihat_14_pair.json
+./target/release/cymbalium validate presets/cy5_hihat_14_pair.json
 
-# Render a Ride Jazz Swing pattern with Bidirectional Hertz + Medium Stochastic
+# 1. Dual-Shell Hi-Hat 8th/16th Groove with Improved CY5.5 Pedal Chick
 ./target/release/cymbalium render-events \
-  --mode presets/cy4_natural_ride.json \
-  --events examples/jazz_swing_ride.json \
-  --quality standard --stochastic medium --adapt-zones \
-  --out outputs/wav/ride_swing.wav --normalize -1.0
+  --preset presets/cy5_hihat_14_pair.json \
+  --events examples/hihat_groove.json \
+  --out outputs/wav/hihat_groove.wav --normalize -1.0
 
-# Render a 16" Thin Crash hard edge hit with Crash Stochastic wash/shimmer
+# 2. Rivet Sizzle Ride Jazz Swing
 ./target/release/cymbalium render-events \
-  --mode presets/cy5_crash_16_thin.json \
-  --events examples/crash_hard_edge.json \
-  --quality standard --stochastic crash-thin --adapt-zones \
-  --out outputs/wav/crash16_hard.wav --normalize -1.0
+  --preset presets/cy4_natural_ride.json --quality standard \
+  --sizzle rivet_medium --events examples/jazz_swing_ride.json --adapt-zones \
+  --out outputs/wav/sizzle_ride.wav --normalize -1.0
+
+# 3. Brush Ride Jazz Swing (CY5.5 S08 ride_v2) & 18" Crash Mallet Swell
+./target/release/cymbalium render-events \
+  --preset presets/cy4_natural_ride.json --quality standard \
+  --events examples/brush_jazz_swing.json --out outputs/wav/brush_swing.wav --normalize -1.0
+./target/release/cymbalium render-events \
+  --preset presets/cy5_crash_18_medium.json --quality standard \
+  --events examples/mallet_swell.json --out outputs/wav/mallet_swell.wav --normalize -1.0
+
+# 4. External Audio Excitation & 16" Crash Full Nonlinear SAV
+./target/release/cymbalium render-events \
+  --preset presets/cy4_natural_ride.json --quality standard \
+  --events examples/external_resonator.json --out outputs/wav/external_res.wav --normalize -1.0
+./target/release/cymbalium render-events \
+  --preset presets/cy5_crash_16_thin.json --quality full \
+  --events examples/crash_hard_edge.json --adapt-zones \
+  --out outputs/wav/crash16_full_sav.wav --normalize -1.0
 ```

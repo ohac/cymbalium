@@ -1,0 +1,21 @@
+{
+  "description": "CY6c Soft Felt Mallet Cymbal Swell on 18-inch Medium Crash.",
+  "duration_s": 5.5,
+  "adapt_zones": true,
+  "mallet": {
+    "preset": "soft_felt",
+    "mode": "hertz"
+  },
+  "mallet_roll": {
+    "start_s": 0.05,
+    "roll_duration_s": 2.6,
+    "peak_time_frac": 0.72,
+    "hits_per_sec": 16.0,
+    "min_velocity": 0.14,
+    "peak_velocity": 0.88,
+    "end_velocity": 0.10,
+    "radius_norm": 0.85,
+    "mallet_hardness": 0.12,
+    "seed": 5507
+  }
+}
