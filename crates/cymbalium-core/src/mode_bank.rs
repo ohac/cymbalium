@@ -189,6 +189,19 @@ impl ModeBank {
         Self::from_manifest_and_bytes(manifest, bytes)
     }
 
+    /// Parse compile-time embedded bytes whose integrity is already covered by an outer SHA-256
+    /// (e.g., Functone Host verifying `plugin.wasm`). Still enforces ALL header, length, dimension,
+    /// finiteness, and physical range checks; skips only the redundant inner SHA-256 pass to stay
+    /// within strict per-call Wasmtime Fuel limits.
+    pub fn from_manifest_json_and_bytes_embedded(
+        manifest_json: &str,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        let root = parse_json(manifest_json)?;
+        let manifest = parse_manifest(&root)?;
+        Self::from_manifest_and_bytes_inner(manifest, bytes, false)
+    }
+
     /// Approximate in-memory footprint of this mode bank's numeric buffers [bytes].
     pub fn memory_bytes(&self) -> usize {
         let m = self.frequencies_hz.len();
@@ -214,6 +227,14 @@ impl ModeBank {
 
     /// Parse and strictly validate binary payload against its manifest.
     pub fn from_manifest_and_bytes(manifest: ModeBankManifest, bytes: &[u8]) -> Result<Self> {
+        Self::from_manifest_and_bytes_inner(manifest, bytes, true)
+    }
+
+    fn from_manifest_and_bytes_inner(
+        manifest: ModeBankManifest,
+        bytes: &[u8],
+        verify_sha256: bool,
+    ) -> Result<Self> {
         if manifest.format_version != FORMAT_VERSION_STR {
             return Err(CymbaliumError::InvalidModeData(format!(
                 "unsupported format_version '{}', expected '{FORMAT_VERSION_STR}'",
@@ -245,12 +266,14 @@ impl ModeBank {
                 manifest.binary_byte_length
             )));
         }
-        let actual_sha = sha256_hex(bytes);
-        if actual_sha != manifest.binary_sha256 {
-            return Err(CymbaliumError::InvalidModeData(format!(
-                "binary SHA-256 mismatch: actual {actual_sha} != manifest {}",
-                manifest.binary_sha256
-            )));
+        if verify_sha256 {
+            let actual_sha = sha256_hex(bytes);
+            if actual_sha != manifest.binary_sha256 {
+                return Err(CymbaliumError::InvalidModeData(format!(
+                    "binary SHA-256 mismatch: actual {actual_sha} != manifest {}",
+                    manifest.binary_sha256
+                )));
+            }
         }
 
         let mut cur = BinReader::new(bytes);

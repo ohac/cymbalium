@@ -14,6 +14,13 @@ name = "cymbalium-core"
 version = "0.4.0-cy6d"
 
 [[package]]
+name = "cymbalium-functone"
+version = "0.4.0-cy6d"
+dependencies = [
+ "cymbalium-core",
+]
+
+[[package]]
 name = "cymbalium-wasm-harness"
 version = "0.4.0-cy6d"
 dependencies = [

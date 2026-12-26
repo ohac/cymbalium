@@ -1,0 +1,206 @@
+{
+  "format_version": 1,
+  "metadata": {
+    "name": "P08 CY1 128-Mode Plate (Functone Default 10M Fuel PASS)"
+  },
+  "settings": {
+    "sample_rate": 48000
+  },
+  "tunings": {
+    "twelve_tet": {
+      "kind": "equal_divisions",
+      "name": "12-TET A440",
+      "reference_hz": 440.0,
+      "reference_degree": "69",
+      "period_ratio": {
+        "kind": "rational",
+        "value": "2/1"
+      },
+      "divisions": 12
+    }
+  },
+  "tempo_maps": {
+    "t": {
+      "base_bpm": "120/1",
+      "changes": []
+    }
+  },
+  "sequences": {
+    "hits": {
+      "length": "2/1",
+      "notes": [
+        {
+          "id": "n1",
+          "start": "0/1",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.5
+        },
+        {
+          "id": "n2",
+          "start": "1/4",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.8
+        },
+        {
+          "id": "n3",
+          "start": "1/2",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.62
+        }
+      ]
+    }
+  },
+  "graphs": {
+    "main": {
+      "parameters": {},
+      "inputs": {},
+      "nodes": {
+        "cymbal": {
+          "kind": "sequence_renderer",
+          "mode": "per_note",
+          "sequence": {
+            "kind": "literal",
+            "value": "hits"
+          },
+          "tuning": {
+            "kind": "literal",
+            "value": "twelve_tet"
+          },
+          "tempo_map": {
+            "kind": "literal",
+            "value": "t"
+          },
+          "output_channels": {
+            "kind": "literal",
+            "value": 1
+          },
+          "voice": {
+            "graph": "v",
+            "output": "audio",
+            "arguments": {
+              "envelope_attack_frames": {
+                "kind": "literal",
+                "value": "16"
+              },
+              "envelope_release_frames": {
+                "kind": "literal",
+                "value": "48000"
+              }
+            },
+            "inputs": {}
+          }
+        }
+      },
+      "outputs": {
+        "audio": {
+          "type": {
+            "kind": "audio"
+          },
+          "source": {
+            "kind": "node_output",
+            "node": "cymbal",
+            "port": "audio"
+          }
+        }
+      }
+    },
+    "v": {
+      "parameters": {
+        "envelope_attack_frames": {
+          "type": {
+            "kind": "frame_count"
+          }
+        },
+        "envelope_release_frames": {
+          "type": {
+            "kind": "frame_count"
+          }
+        }
+      },
+      "inputs": {},
+      "nodes": {
+        "p": {
+          "kind": "primitive",
+          "op": "plugin_source",
+          "parameters": {
+            "plugin_id": {
+              "kind": "literal",
+              "value": "org.cymbalium.plate-128"
+            },
+            "plugin_version": {
+              "kind": "literal",
+              "value": "0.4.0"
+            },
+            "module_sha256": {
+              "kind": "literal",
+              "value": "34847bb3ccb8f6579a60494dd5e44cca4e14eee04428a07ceae92a4023053158"
+            },
+            "sample_rate": {
+              "kind": "literal",
+              "value": 48000
+            },
+            "channel_count": {
+              "kind": "literal",
+              "value": 1
+            },
+            "seed": {
+              "kind": "literal",
+              "value": "42"
+            },
+            "frequency_hz": {
+              "kind": "note_field",
+              "field": "frequency_hz"
+            },
+            "velocity": {
+              "kind": "note_field",
+              "field": "amplitude"
+            },
+            "frames": {
+              "kind": "note_field",
+              "field": "gate_frames"
+            },
+            "quality": {
+              "kind": "literal",
+              "value": "standard"
+            },
+            "backend": {
+              "kind": "literal",
+              "value": "f32"
+            },
+            "strike_position": {
+              "kind": "literal",
+              "value": 0.62
+            }
+          }
+        }
+      },
+      "outputs": {
+        "audio": {
+          "type": {
+            "kind": "audio"
+          },
+          "source": {
+            "kind": "node_output",
+            "node": "p",
+            "port": "audio"
+          }
+        }
+      }
+    }
+  }
+}

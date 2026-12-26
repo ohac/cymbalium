@@ -15,7 +15,32 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 - **CY6b (Complete — 10/10 user listening)**: Bidirectional Hertz + Lankarani–Nikravesh stick contact, `SplitMix64` / `Xoshiro256++` PRNG contract, Stochastic DSP A–E + Independent OU Modal Drift + Givens energy-canonical option, separated Preset × Quality (`light` / `minimal-hertz` / `standard`), 9 Ride/Crash/Plate presets (16 mode banks), hardened input validation ([docs/CY6b-results.md](docs/CY6b-results.md), [docs/CY6b-listening-notes.md](docs/CY6b-listening-notes.md))
 - **CY6c (Complete — 14 良い / 0 普通 / 0 不自然 / 7 未評価)**: Dual-Shell 14" Hi-Hat + improved CY5.5 Pedal Chick (with CY5 legacy compatibility) + Open Shimmer + Choke, Mallet (`Hertz` & `SmoothPulse`, Roll/Swell), Brush (`Tap`/`Slap`/`Sweep`/`Scrape`/`Swirl`, `ride_v2`/`ride_v1`/`hihat`), Rivet & Chain Sizzle (`Noise`/`Stochastic`/`Hybrid`), pure sample-buffer External Audio Excitation (+ CLI WAV input & Resonator Effect), optional Full Nonlinear SAV (`CMYN` v1) ([docs/CY6c-results.md](docs/CY6c-results.md), [docs/CY6c-listening-notes.md](docs/CY6c-listening-notes.md))
 - **CY6d (Complete — audio quality passed)**: Safe Rust auto-vectorized `f64` & hybrid `f32` backends (`--backend f64-ref | f64 | f32`), in-memory portable DSP Core (`from_memory`, `render_block_f32`, `schedule_strike_at_offset`, `trigger_choke_at_offset`, latency/tail/memory queries), verified `wasm32-unknown-unknown` Scalar & SIMD128 Node.js execution (`~441 KB`, Full SAV real-time `0.775x` RTF in WASM!), `list-presets` & verified self-contained Nix packaging. Listening (`D01/D04/D06/D11/D12`): 4 indistinguishable / 1 slight difference (practically fine); `D02/D03/D05/D07/D08/D09/D10` 未評価. ([docs/CY6d-results.md](docs/CY6d-results.md), [docs/CY6d-listening-notes.md](docs/CY6d-listening-notes.md), [docs/CY7-functone-handoff.md](docs/CY7-functone-handoff.md))
-- **CY7 (Next — not started)**: Functone WASM Plugin adapter crate (recommended default backend: `ComputeBackend::F32`, retaining `F64Optimized` & `F64Reference`)
+- **CY7a (Complete — pending user listening)**: Standalone `cymbalium-functone` Functone ABI v1 adapter crate (zero external deps, minimal FFI-only `unsafe`, compile-time embedded assets, Q4.28 rounding), verified on the real unmodified Functone Wasmtime Host (`108–121.5 dB` SNR vs Native `f32`, `plate-32` & `plate-128` SIMD128 pass default `10M` Fuel end-to-end; 512-mode Ride/Crash pass `plugin test --fuel 60000000`). See [docs/CY7a-results.md](docs/CY7a-results.md) and [docs/CY7b-abi-requirements.md](docs/CY7b-abi-requirements.md).
+- **CY7b (Next — awaiting CY7a review)**: General physical-modeling ABI extensions (configurable Fuel, persistent instrument instances, sample-offset events, continuous Pedal/Choke, audio input, latency/tail reporting, shared assets)
+
+## Functone Plugin (CY7a) — Build, Bundle, Install & Use (NixOS)
+
+```bash
+# 1. Build Scalar & SIMD128 WASM plugin bundles (per-instrument split bundles recommended)
+python3 tools/build_functone_bundles.py --only org.cymbalium.plate-128,org.cymbalium.ride-natural --both --include-sav
+
+# 2. Install into an isolated (or default) Functone Plugin Store
+export FUNCTONE_PLUGIN_DIR=/tmp/functone-plugins   # omit to use default XDG store
+functone plugin install outputs/functone-bundles/simd128/org.cymbalium.plate-128
+functone plugin list
+functone plugin verify org.cymbalium.plate-128 --json
+
+# 3. Smoke test inside Functone Wasmtime Host
+functone plugin test outputs/functone-bundles/simd128/org.cymbalium.plate-128 \
+  --sample-rate 48000 --frames 48000 --frequency 440 --velocity 0.8 --seed 42 -o plate128.wav
+# 512-mode Ride/Crash require --fuel 60000000 (SIMD128):
+functone plugin test outputs/functone-bundles/simd128/org.cymbalium.ride-natural \
+  --sample-rate 48000 --frames 48000 --frequency 440 --velocity 0.8 --seed 42 --fuel 60000000 -o ride.wav
+
+# 4. Render a Functone Project (P08 runs within unmodified default 10M Fuel)
+functone validate examples/functone/P08_plate128_functone_default_fuel.json
+functone render examples/functone/P08_plate128_functone_default_fuel.json -o p08.wav
+```
 
 ## Repository Layout
 

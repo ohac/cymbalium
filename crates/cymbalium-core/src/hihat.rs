@@ -294,6 +294,36 @@ impl HiHatPreset {
         })
     }
 
+    /// Load a compile-time embedded Hi-Hat preset whose bytes are covered by an outer module SHA-256.
+    pub fn from_memory_embedded(
+        preset_json: &str,
+        top_manifest_json: &str,
+        top_bin: &[u8],
+        bottom_manifest_json: &str,
+        bottom_bin: &[u8],
+    ) -> Result<Self> {
+        let root = parse_json(preset_json)?;
+        let top_bank = ModeBank::from_manifest_json_and_bytes_embedded(top_manifest_json, top_bin)?;
+        let bottom_bank =
+            ModeBank::from_manifest_json_and_bytes_embedded(bottom_manifest_json, bottom_bin)?;
+        let params = if let Some(pobj) = root.get("hihat_params") {
+            HiHatPairParams::from_json(pobj)?
+        } else {
+            HiHatPairParams::default()
+        };
+        Ok(Self {
+            preset_id: root.req_str("preset_id")?,
+            display_name: root.req_str("display_name")?,
+            description: root
+                .opt_str("description")?
+                .unwrap_or("Dual-Shell 14\" Hi-Hat")
+                .to_owned(),
+            top_bank,
+            bottom_bank,
+            params,
+        })
+    }
+
     /// Approximate total in-memory footprint of both Hi-Hat mode banks [bytes].
     pub fn mode_banks_memory_bytes(&self) -> usize {
         self.top_bank.memory_bytes() + self.bottom_bank.memory_bytes()

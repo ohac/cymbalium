@@ -4,6 +4,7 @@ members = [
     "crates/cymbalium-core",
     "crates/cymbalium-cli",
     "crates/cymbalium-wasm-harness",
+    "crates/cymbalium-functone",
 ]
 
 [workspace.package]

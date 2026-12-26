@@ -1,0 +1,239 @@
+{
+  "format_version": 1,
+  "metadata": {
+    "name": "P03 CY5 Bright Ride Jazz Swing"
+  },
+  "settings": {
+    "sample_rate": 48000
+  },
+  "tunings": {
+    "twelve_tet": {
+      "kind": "equal_divisions",
+      "name": "12-TET A440",
+      "reference_hz": 440.0,
+      "reference_degree": "69",
+      "period_ratio": {
+        "kind": "rational",
+        "value": "2/1"
+      },
+      "divisions": 12
+    }
+  },
+  "tempo_maps": {
+    "t": {
+      "base_bpm": "140/1",
+      "changes": []
+    }
+  },
+  "sequences": {
+    "hits": {
+      "length": "2/1",
+      "notes": [
+        {
+          "id": "s1",
+          "start": "0/1",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.72
+        },
+        {
+          "id": "s2",
+          "start": "1/4",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.58
+        },
+        {
+          "id": "s3",
+          "start": "5/12",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.44
+        },
+        {
+          "id": "s4",
+          "start": "1/2",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.76
+        },
+        {
+          "id": "s5",
+          "start": "3/4",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.6
+        },
+        {
+          "id": "s6",
+          "start": "11/12",
+          "duration": "1/4",
+          "gate": "1/4",
+          "pitch": {
+            "kind": "degree",
+            "value": "69"
+          },
+          "amplitude": 0.46
+        }
+      ]
+    }
+  },
+  "graphs": {
+    "main": {
+      "parameters": {},
+      "inputs": {},
+      "nodes": {
+        "cymbal": {
+          "kind": "sequence_renderer",
+          "mode": "per_note",
+          "sequence": {
+            "kind": "literal",
+            "value": "hits"
+          },
+          "tuning": {
+            "kind": "literal",
+            "value": "twelve_tet"
+          },
+          "tempo_map": {
+            "kind": "literal",
+            "value": "t"
+          },
+          "output_channels": {
+            "kind": "literal",
+            "value": 1
+          },
+          "voice": {
+            "graph": "v",
+            "output": "audio",
+            "arguments": {
+              "envelope_attack_frames": {
+                "kind": "literal",
+                "value": "16"
+              },
+              "envelope_release_frames": {
+                "kind": "literal",
+                "value": "144000"
+              }
+            },
+            "inputs": {}
+          }
+        }
+      },
+      "outputs": {
+        "audio": {
+          "type": {
+            "kind": "audio"
+          },
+          "source": {
+            "kind": "node_output",
+            "node": "cymbal",
+            "port": "audio"
+          }
+        }
+      }
+    },
+    "v": {
+      "parameters": {
+        "envelope_attack_frames": {
+          "type": {
+            "kind": "frame_count"
+          }
+        },
+        "envelope_release_frames": {
+          "type": {
+            "kind": "frame_count"
+          }
+        }
+      },
+      "inputs": {},
+      "nodes": {
+        "p": {
+          "kind": "primitive",
+          "op": "plugin_source",
+          "parameters": {
+            "plugin_id": {
+              "kind": "literal",
+              "value": "org.cymbalium.ride-bright"
+            },
+            "plugin_version": {
+              "kind": "literal",
+              "value": "0.4.0"
+            },
+            "module_sha256": {
+              "kind": "literal",
+              "value": "95237cfdca06284f253ad9c589998953088da23219524645e60e438b98d33c65"
+            },
+            "sample_rate": {
+              "kind": "literal",
+              "value": 48000
+            },
+            "channel_count": {
+              "kind": "literal",
+              "value": 1
+            },
+            "seed": {
+              "kind": "literal",
+              "value": "42"
+            },
+            "frequency_hz": {
+              "kind": "note_field",
+              "field": "frequency_hz"
+            },
+            "velocity": {
+              "kind": "note_field",
+              "field": "amplitude"
+            },
+            "frames": {
+              "kind": "note_field",
+              "field": "gate_frames"
+            },
+            "quality": {
+              "kind": "literal",
+              "value": "standard"
+            },
+            "backend": {
+              "kind": "literal",
+              "value": "f32"
+            },
+            "strike_position": {
+              "kind": "literal",
+              "value": 0.62
+            }
+          }
+        }
+      },
+      "outputs": {
+        "audio": {
+          "type": {
+            "kind": "audio"
+          },
+          "source": {
+            "kind": "node_output",
+            "node": "p",
+            "port": "audio"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "cymbalium-functone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Functone WASM Plugin ABI v1 adapter for Cymbalium (zero external crate dependencies)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cymbalium-core = { path = "../cymbalium-core" }
+
+[features]
+default = ["preset-all"]
+preset-all = [
+    "preset-cy1-plate-32",
+    "preset-cy1-plate-128",
+    "preset-cy3-classic-ride",
+    "preset-cy4-natural-ride",
+    "preset-cy5-bright-ride",
+    "preset-cy5-crash-16-thin",
+    "preset-cy5-crash-18-medium",
+    "preset-cy5-hihat-14-pair",
+]
+preset-cy1-plate-32 = []
+preset-cy1-plate-128 = []
+preset-cy3-classic-ride = []
+preset-cy4-natural-ride = []
+preset-cy5-bright-ride = []
+preset-cy5-crash-16-thin = []
+preset-cy5-crash-18-medium = []
+preset-cy5-hihat-14-pair = []
+# Optional: embed CMYN v1 nonlinear SAV tensors (increases module size by ~376 KB per SAV preset).
+include-sav = []
+
+[lints.rust]
+# Minimal, explicitly audited FFI boundary unsafe ONLY for Functone ABI v1 extern "C" exports
+# and Guest heap allocator. cymbalium-core and cymbalium-cli remain strictly unsafe_code = "forbid".
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"

@@ -216,6 +216,39 @@ impl CymbalPreset {
         Self::assemble(root.as_ref(), active_bank, base_bank, nonlinear_bank)
     }
 
+    /// Construct a preset from compile-time embedded bytes already covered by an outer module SHA-256.
+    pub fn from_memory_embedded(
+        preset_json: Option<&str>,
+        active: (&str, &[u8]),
+        base: Option<(&str, &[u8])>,
+        nonlinear: Option<(&str, &[u8])>,
+    ) -> Result<Self> {
+        let root = match preset_json {
+            Some(t) => Some(parse_json(t)?),
+            None => None,
+        };
+        if let Some(r) = &root {
+            if r.get("top_mode_manifest").is_some() {
+                return Err(CymbaliumError::InvalidParameter(
+                    "preset is a Dual-Shell Hi-Hat preset; use HiHatPreset::from_memory_embedded"
+                        .into(),
+                ));
+            }
+        }
+        let active_bank = ModeBank::from_manifest_json_and_bytes_embedded(active.0, active.1)?;
+        let base_bank = match base {
+            Some((j, b)) => Some(ModeBank::from_manifest_json_and_bytes_embedded(j, b)?),
+            None => None,
+        };
+        let nonlinear_bank = match nonlinear {
+            Some((j, b)) => {
+                Some(NonlinearCouplingBank::from_manifest_json_and_bytes_embedded(j, b)?)
+            }
+            None => None,
+        };
+        Self::assemble(root.as_ref(), active_bank, base_bank, nonlinear_bank)
+    }
+
     /// Shared preset assembly (identical semantics for file-based and in-memory loading).
     fn assemble(
         root: Option<&JsonValue>,
