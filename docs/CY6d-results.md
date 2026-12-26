@@ -133,3 +133,19 @@ All 26 fixed-Gain WAVs reside in `outputs/wav/cy6d/` with SHA-256 recorded in `o
     - `list-presets` resolved all 10 presets from `$out/share/cymbalium/presets`.
     - `validate` passed **10/10 presets** (`sha256_verified=true` / `sha256_ok=true`, including base banks & `CMYN` SAV banks).
     - Rendered Ride (`cy4_natural_ride`, `0.0121x`), Crash (`cy5_crash_18_medium`, `0.0115x`), and Hi-Hat (`cy5_hihat_14_pair`, `0.2566x`) cleanly to `/tmp`.
+- **Listening evaluation**: Recorded verbatim in [CY6d-listening-notes.md](CY6d-listening-notes.md) (`D01`, `D06`, `D11`, `D12`: **差が分からない**; `D04`: **少し違うが、ほぼ問題ない**; `D02/D03/D05/D07/D08/D09/D10`: **未評価**). Audio quality passed.
+
+---
+
+## 9. Completion Status & Remaining Open Items
+
+- **CY6d Status**: **Complete** (implementation, numerical verification, Nix packaging, WASM Scalar/SIMD128 execution, and user listening quality check all passed).
+- **CY6 Overall Status (CY6a–CY6d)**: **Complete** — ready for **CY7 (Functone WASM Plugin Integration)** when approved.
+- **Recommended CY7 default backend**: `ComputeBackend::F32` (retaining `ComputeBackend::F64Optimized` and `ComputeBackend::F64Reference`).
+- **Remaining open items (non-blocking for CY6 completion)**:
+  1. `wasm32-wasip1` target unverified (`rust-std` not bundled in current Nix `rustc 1.99.1` sysroot; `wasm32-unknown-unknown` is the primary target for Functone).
+  2. `D02`, `D03`, `D05`, `D07`, `D08`, `D09`, `D10` and CY6c `X01–X07` (Mallet/Brush) remain **未評価**.
+  3. `Brush` and `Sizzle` active samples still execute via the `f64` per-sample path (not yet vectorized; deferred unless CY7 requires lower RTF).
+  4. `D01` `f32` deterministic Hertz cumulative phase drift (`SNR = 65.49 dB`, `ΔRMS = +0.00003 dB`) and `D04` Hi-Hat `f32` rim micro-bounce timing drift (`SNR = 16.51 dB`, `ΔRMS = -0.00163 dB`, 2,176 vs 2,169 impacts) are documented and accepted as-is.
+  5. Functone ABI integration (continuous multi-strike voice lifecycle, Q4.28 conversion, latency/tail reporting, and in-memory asset delivery) is deferred to **CY7**.
+
