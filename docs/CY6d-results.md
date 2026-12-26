@@ -54,9 +54,15 @@ Mode bank load times: `~6.5 ms` (Hi-Hat) / `~12.3–13.5 ms` (Ride/Crash).
 ## 5. WebAssembly (`wasm32-unknown-unknown`) Verification in Node.js
 
 - **`wasm32-unknown-unknown`**: installed & verified (both Scalar and `+simd128`).
-- **`wasm32-wasip1`**: NOT bundled in the current Nix `rustc 1.99.1` sysroot (only `wasm32-unknown-unknown` and `wasm32v1-none`).
+- **`wasm32-wasip1`**: **unverified** — `rust-std` for `wasm32-wasip1` is not bundled in the current Nix `rustc 1.99.1` sysroot (only `wasm32-unknown-unknown` and `wasm32v1-none`). `wasm32-unknown-unknown` is the primary target for Functone plugin hosting.
 - **Binary size**: Scalar `454,409 bytes` (~444 KB) | SIMD128 `451,802 bytes` (~441 KB)
-- **Code section SIMD128 `0xfd` prefix bytes**: Scalar `57` → SIMD128 **`3,568`** (verified emitted SIMD128!)
+- **Decoded WebAssembly SIMD128 opcodes in Code section** (`0xfd <uleb128>`):
+  - **Scalar build**: `0` `f32x4.*` / `f64x2.*` / `v128.store` ops (5 incidental `0xfd 0x00` bytes inside scalar immediates).
+  - **SIMD128 build** (`2,229` FP/load/store SIMD128 opcodes across 298 functions):
+    - `v128.load32_splat`: `755` | `v128.load`: `749` | `v128.load64_splat`: `161` | `v128.store`: `22`
+    - `f64x2.mul`: `192` | `f64x2.add`: `107` | `f64x2.sub`: `28` | `f64x2.div`: `3`
+    - `f32x4.mul`: `88` | `f32x4.add`: `55` | `f32x4.sub`: `13` | `f32x4.abs`: `6`
+    - `v128.load64_zero`: `28` | `v128.load32_zero`: `11` | `v128.load16_splat`: `4` | `v128.load8_splat`: `4`
 
 | Workload | WASM Scalar RTF | WASM SIMD128 RTF | SIMD128 Speedup | Linear Mem | Native Parity (SNR / ΔRMS) |
 |---|---:|---:|---:|---:|---|
@@ -65,26 +71,45 @@ Mode bank load times: `~6.5 ms` (Hi-Hat) / `~12.3–13.5 ms` (Ride/Crash).
 | Std+Stoch Ride `f32` | `0.1147x` | **`0.0828x`** | **`1.39×`** | `4.63 MB` | (same stochastic stream) |
 | Full SAV Crash `f32` | `1.6277x` | **`0.7749x`** | **`2.10×`** | `5.81 MB` | **`110.01 dB`** / `+0.00000 dB` |
 
+### `unsafe` Audit
+- `crates/cymbalium-core`: **`unsafe_code = "forbid"`** (zero `unsafe`).
+- `crates/cymbalium-cli`: **`unsafe_code = "forbid"`** (zero `unsafe`).
+- `crates/cymbalium-wasm-harness`: **`unsafe_code = "deny"`** with minimal, explicitly documented `#[allow(unsafe_code)]` FFI boundary functions only (`wasm_alloc`, `wasm_free`, `slice_from_raw`, `cym_create`, `cym_destroy`, `cym_schedule_strike`, `cym_render_f32`, `cym_reset`, `cym_latency_samples`, `cym_dsp_state_bytes`, `cym_active_mode_count`).
+
 ---
 
-## 6. D01–D12 Listening Comparison WAVs (Fixed Gain, 48 kHz / PCM24 / Mono)
+## 6. D01–D12 Listening Comparison WAVs (All 26 Files, Fixed Gain, 48 kHz / PCM24 / Mono)
 
 All 26 fixed-Gain WAVs reside in `outputs/wav/cy6d/` with SHA-256 recorded in `outputs/metadata/cy6d_wav_hashes.json` and full numerical metrics in `outputs/metadata/cy6d_verification.json`. No independent normalization was applied so Gain differences remain audible.
 
-| ID | Workload | `f64-ref` vs `f64` | `f64-ref` vs `f32` (SNR / ΔRMS / ΔCentroid) | Notes |
+| ID | Filename | Backend / Target | Comparison Target | Metrics (vs `f64-ref` unless noted) |
 |---|---|---|---|---|
-| `D01` | Standard Ride Jazz Swing | `999 dB` | `65.49 dB` / `+0.0000 dB` / `+0.00 Hz` | Tiny cumulative phase drift over 4.8 s in `DeterministicHertz` |
-| `D02` | Std+Stoch Ride Jazz Swing | `999 dB` | `94.11 dB` / `+0.0000 dB` / `+0.00 Hz` | Poles refreshed per 48-sample control quantum |
-| `D03` | Bright Ride Lingering Restrikes | — | `94.74 dB` / `-0.0000 dB` / `-0.00 Hz` | |
-| `D04` | Hi-Hat Groove (Chick + Shimmer) | `999 dB` | `16.51 dB` / `-0.0016 dB` / `-0.95 Hz` | Multi-point rim-slap timing diverges; perceptually identical energy/spectrum |
-| `D05` | Hi-Hat Pedal Chick | — | `69.87 dB` / `-0.0001 dB` / `-0.04 Hz` | |
-| `D06` | 16" Thin Crash Full SAV Hard | `999 dB` | **`121.43 dB`** / `+0.0000 dB` / `+0.00 Hz` | Rel. SAV energy err: `6.58e-11` (`f64`), `1.25e-10` (`f32`) |
-| `D07` | 18" Medium Crash Std+Stoch | — | `96.00 dB` / `-0.0000 dB` / `+0.01 Hz` | |
-| `D08` | Rivet Sizzle Ride | — | `999 dB` | Delegates active sizzle step to `f64` |
-| `D09` | Brush Ride Jazz Swing | — | `999 dB` | Delegates active brush step to `f64` |
-| `D10` | 18" Crash Mallet Swell | — | `76.49 dB` / `-0.0004 dB` / `+0.02 Hz` | |
-| `D11` | Standard Ride `f32` WASM SIMD128 | — | **`118.81 dB`** vs Native `f32` | Executed in Node.js WebAssembly |
-| `D12` | 16" Crash Full SAV `f32` WASM SIMD128 | — | **`110.01 dB`** vs Native `f32` | Executed in Node.js WebAssembly |
+| `D01` | `D01_ride_std_swing_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D01` | `D01_ride_std_swing_f64.wav` | `f64` | `D01 f64-ref` | `SNR=999.0 dB` (PCM24 identical) |
+| `D01` | `D01_ride_std_swing_f32.wav` | `f32` | `D01 f64-ref` | `SNR=65.49 dB`, `ΔRMS=+0.00003 dB`, `ΔCent=+0.003 Hz`, `ΔBand=0.0010 pp` (cumulative `f32` phase drift across 512 modes over 4.8 s) |
+| `D02` | `D02_ride_std_stoch_swing_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D02` | `D02_ride_std_stoch_swing_f64.wav` | `f64` | `D02 f64-ref` | `SNR=999.0 dB` |
+| `D02` | `D02_ride_std_stoch_swing_f32.wav` | `f32` | `D02 f64-ref` | `SNR=94.11 dB`, `ΔRMS=+0.00001 dB`, `ΔCent=+0.001 Hz`, `ΔBand=0.0001 pp` |
+| `D03` | `D03_bright_ride_restrikes_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D03` | `D03_bright_ride_restrikes_f32.wav` | `f32` | `D03 f64-ref` | `SNR=94.74 dB`, `ΔRMS=-0.00002 dB`, `ΔCent=-0.002 Hz`, `ΔBand=0.0002 pp` |
+| `D04` | `D04_hihat_groove_f64ref.wav` | `f64-ref` | Baseline | `peak_stick=226.5321 N`, `peak_rim=112.4332 N`, `rim_impacts=2176`, `chick=1`, `J_rim=3.167779 N·s`, `J_stick=0.895730 N·s` |
+| `D04` | `D04_hihat_groove_f64.wav` | `f64` | `D04 f64-ref` | `SNR=999.0 dB` |
+| `D04` | `D04_hihat_groove_f32.wav` | `f32` | `D04 f64-ref` | `SNR=16.51 dB`, `ΔRMS=-0.00163 dB`, `ΔCent=-0.946 Hz`, `ΔBand=0.1982 pp`; `peak_stick=226.5320 N`, `peak_rim=112.4317 N`, `rim_impacts=2169` (-7), `chick=1`, `J_rim=3.173553 N·s`, `J_stick=0.895948 N·s` |
+| `D05` | `D05_hihat_pedal_chick_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D05` | `D05_hihat_pedal_chick_f32.wav` | `f32` | `D05 f64-ref` | `SNR=69.87 dB`, `ΔRMS=-0.00015 dB`, `ΔCent=-0.041 Hz`, `ΔBand=0.0009 pp` |
+| `D06` | `D06_crash16_full_sav_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D06` | `D06_crash16_full_sav_f64.wav` | `f64` | `D06 f64-ref` | `SNR=999.0 dB`, rel. SAV energy err `6.58e-11` |
+| `D06` | `D06_crash16_full_sav_f32.wav` | `f32` | `D06 f64-ref` | `SNR=121.43 dB`, `ΔRMS=0.00000 dB`, rel. SAV energy err `1.25e-10` |
+| `D07` | `D07_crash18_std_stoch_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D07` | `D07_crash18_std_stoch_f32.wav` | `f32` | `D07 f64-ref` | `SNR=96.00 dB`, `ΔRMS=-0.00000 dB`, `ΔCent=+0.006 Hz`, `ΔBand=0.0001 pp` |
+| `D08` | `D08_sizzle_rivet_ride_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D08` | `D08_sizzle_rivet_ride_f32.wav` | `f32` | `D08 f64-ref` | `SNR=999.0 dB` (active sizzle step delegates to `f64`) |
+| `D09` | `D09_brush_ride_swing_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D09` | `D09_brush_ride_swing_f32.wav` | `f32` | `D09 f64-ref` | `SNR=999.0 dB` (active brush step delegates to `f64`) |
+| `D10` | `D10_mallet_swell_crash18_f64ref.wav` | `f64-ref` | Baseline | — |
+| `D10` | `D10_mallet_swell_crash18_f32.wav` | `f32` | `D10 f64-ref` | `SNR=76.49 dB`, `ΔRMS=-0.00042 dB`, `ΔCent=+0.019 Hz`, `ΔBand=0.0002 pp` |
+| `D11` | `D11_ride_std_f32_wasm_simd128.wav` | WASM SIMD128 `f32` | `D01 f32` (Native) | `SNR=118.81 dB`, `ΔRMS=0.00000 dB` |
+| `D12` | `D12_crash16_sav_f32_wasm_simd128.wav` | WASM SIMD128 `f32` | `D06 f32` (Native) | `SNR=110.01 dB`, `ΔRMS=+0.00000 dB` |
 
 ---
 
@@ -97,7 +122,14 @@ All 26 fixed-Gain WAVs reside in `outputs/wav/cy6d/` with SHA-256 recorded in `o
 
 ---
 
-## 8. CLI & Nix Packaging
+## 8. CLI & Nix Packaging Verification
 
 - Added `list-presets`, `--backend <f64-ref|f64|f32>`, `--presets-dir`, `CYMBALIUM_DATA_DIR`, and exe-relative `../share/cymbalium/presets` resolution.
 - `flake.nix` upgraded to `0.4.0-cy6d` with `lld` in devShell and self-contained preset/asset installation in `$out/share/cymbalium/`.
+- **Verified with single-thread / `CARGO_BUILD_JOBS=2` / `nice -n 15` / `--max-jobs 1`**:
+  - `nix flake check`: **all checks passed** (`devShells.x86_64-linux.default`, `packages.x86_64-linux.default`).
+  - `nix build`: built `/nix/store/lpng9x4is28bgsppr28p11b9nn852is2-cymbalium-0.4.0-cy6d/bin/cymbalium`.
+  - Executed from `/tmp` (zero repo path dependency):
+    - `list-presets` resolved all 10 presets from `$out/share/cymbalium/presets`.
+    - `validate` passed **10/10 presets** (`sha256_verified=true` / `sha256_ok=true`, including base banks & `CMYN` SAV banks).
+    - Rendered Ride (`cy4_natural_ride`, `0.0121x`), Crash (`cy5_crash_18_medium`, `0.0115x`), and Hi-Hat (`cy5_hihat_14_pair`, `0.2566x`) cleanly to `/tmp`.

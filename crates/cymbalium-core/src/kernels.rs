@@ -45,8 +45,12 @@ impl ComputeBackend {
     }
 }
 
-/// Threshold below which `f32` modal states are flushed to exact `0.0` at block boundaries
-/// to prevent IEEE-754 subnormal/denormal CPU slowdown (well below -480 dBFS).
+/// Intentional near-zero state truncation threshold (`~-480 dBFS`) for `f32` modal states.
+///
+/// Note: `1.0e-24` is intentionally well above the IEEE-754 `f32` normal/subnormal boundary
+/// (`~1.175e-38`) so decaying tails snap cleanly to exact `0.0` before approaching subnormal range
+/// and triggering denormal stalls. It is applied strictly on absolute-clock boundaries (never at
+/// arbitrary host block ends) to preserve bit-exact block-size invariance.
 pub const F32_SUBNORMAL_FLUSH: f32 = 1.0e-24;
 
 /// Flush near-zero `f32` modal states to `0.0` in-place (auto-vectorizes cleanly).

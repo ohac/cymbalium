@@ -42,15 +42,22 @@ At each sample index $n = 0, 1, 2, \dots$:
 To preserve physical stability while enabling SIMD auto-vectorization:
 - **Kept in `f64`**: ZOH pole computation (`exp`/`sin`/`cos`), frequency/decay prewarping, bidirectional Hertz + Lankarani–Nikravesh contact integration, OU/Givens control updates, PRNG draws, Hi-Hat Pedal Chick envelopes, and SAV scalar energy/Sherman–Morrison solver.
 - **Accelerated in `f32`**: Modal free-decay / multi-drive state updates (`modal_free_decay_accum_f32`, `modal_multi_drive_block_f32`, `modal_step_readout_f32`), dot products (`dot_chunked_f32`), and low-rank SAV tensor contractions (`sav_eval_potential_and_grad_hybrid_f32`).
-- **Subnormal threshold**: `F32_SUBNORMAL_FLUSH = 1.0e-24` (below `-480 dBFS`).
+- **Near-zero state truncation threshold**: `F32_SUBNORMAL_FLUSH = 1.0e-24` (`~-480 dBFS`).
+  - This is an **intentional near-zero truncation threshold**, NOT the IEEE-754 `f32` subnormal boundary (`~1.175e-38`). It snaps decaying `f32` modal states to exact `0.0` well before they can enter subnormal range and incur denormal stalls.
+  - **Applied to**: `f32` modal state vectors (`z_re`, `z_im`) only (never applied to `f64` control state, Hertz contact variables, or SAV energy/auxiliary variables).
+  - **Schedule (block-size invariant)**: Anchored strictly to absolute internal clocks — tile boundaries (`sample_clock % 64 == 0` in `LinearModalEngine` and `DeterministicHertz`), fixed control-quantum boundaries (`control_block_samples = 48` in `Unified`), and `int_clock % 1024 < ov` in `HiHatEngine`. Never tied to host `render_block` sizes.
+  - **Impact on free decay**: `-480 dBFS` is ~336 dB below the 24-bit PCM LSB (`-144 dBFS`), so it has zero audible or measurable impact on $T_{60}$ or decay tails while guaranteeing exact `0.0` silence at rest.
 
 ## 6. Reproducibility Tiers & Verified Thresholds
 
-| Tier | Comparison | Verified Result (`0.4.0-cy6d`) |
-|---|---|---|
-| **Tier 1** | `F64Reference` vs CY6b / CY6c WAV SHA-256 | **Bit-exact match** (`B01`, `N01`, disk `20/20` CY6b + `62/62` CY6c) |
-| **Tier 2A** | `F64Optimized` vs `F64Reference` | **SNR = 999 dB** (PCM24 identical) on `D01`, `D02`, `D04`, `D06` |
-| **Tier 2B** | `F32` vs `F64Reference` | `D06` SAV: **121.43 dB** (rel. SAV energy err `1.25e-10`); `D02/D03/D07` Stoch: **94–96 dB**; `D10` Mallet: **76.49 dB**; `D01` Det. Hertz: **65.49 dB** (`ΔRMS 0.0000 dB`, `ΔCentroid 0.00 Hz`, phase drift only); `D05` Chick: **69.87 dB**; `D04` Hi-Hat Groove: **16.51 dB** (`ΔRMS -0.0016 dB`, `ΔCentroid -0.95 Hz`, chaotic rim-slap timing divergence) |
-| **Tier 2C** | Native vs WASM Scalar / SIMD128 (`wasm32-unknown-unknown`) | Standard Ride `f64-ref`: **118.81 dB**; Standard Ride `f32`: **118.81 dB**; Full SAV Crash `f32`: **110.01 dB** (`ΔRMS +0.00000 dB`) |
+| Tier | Comparison | Target Tolerance | Verified Result (`0.4.0-cy6d`) |
+|---|---|---|---|
+| **Tier 1** | `F64Reference` vs CY6b / CY6c WAV SHA-256 | Bit-exact | **PASS** (`20/20` CY6b + `62/62` CY6c on disk; `B01` & `N01` re-render exact match) |
+| **Tier 2A** | `F64Optimized` vs `F64Reference` | SNR `> 120 dB`, `ΔRMS < 0.001 dB` | **PASS** (`SNR = 999.0 dB` / PCM24 identical on `D01`, `D02`, `D04`, `D06`) |
+| **Tier 2B** | `F32` vs `F64Reference` (Single-Shell deterministic) | SNR `>= 75 dB`, `ΔRMS <= 0.05 dB`, `ΔCentroid <= 10 Hz`, `ΔBand <= 0.3 pp` | **`D01`**: `SNR = 65.49 dB` (below 75 dB target due to tiny cumulative `f32` phase drift across 512 modes over 4.8 s), `ΔRMS = +0.00003 dB`, `ΔCentroid = +0.003 Hz`, `ΔBand = 0.0010 pp`. **`D06` SAV**: **`121.43 dB`** (rel. SAV energy err `1.25e-10`). **`D10` Mallet**: **`76.49 dB`**. |
+| **Tier 2B** | `F32` vs `F64Reference` (Stochastic / Brush / Sizzle) | `ΔRMS <= 0.10 dB`, `ΔCentroid <= 25 Hz` | **PASS** (`D02`: `94.11 dB` / `ΔRMS +0.00001 dB`; `D03`: `94.74 dB`; `D07`: `96.00 dB`; `D08`/`D09`: `999.0 dB` via `f64` active step) |
+| **Tier 2B** | `F32` vs `F64Reference` (Dual-Shell Hi-Hat) | `ΔRMS <= 0.15 dB`, `ΔCentroid <= 30 Hz`, `min_force >= 0` | **PASS** (`D05` Chick: `69.87 dB`, `ΔRMS -0.00015 dB`; `D04` Groove: `SNR = 16.51 dB` due to 7 rim micro-bounce timing shifts out of 2,176 discontinuous unilateral collisions, `ΔRMS = -0.00163 dB`, `ΔCentroid = -0.946 Hz`, `ΔBand = 0.1982 pp`, `min_force = 0.0`) |
+| **Tier 2C** | Native vs WASM Scalar / SIMD128 (`wasm32-unknown-unknown`) | `f64-ref` `>= 110 dB`, `f32` `>= 75 dB`, `ΔRMS <= 0.05 dB` | **PASS** (Standard Ride `f64-ref`: **`118.81 dB`**; Standard Ride `f32`: **`118.81 dB`**; Full SAV Crash `f32`: **`110.01 dB`**, `ΔRMS +0.00000 dB`) |
 
-Note: Cross-target `f32` / `f64` outputs may differ in trailing ULPs due to platform `libm` and FMA contraction; Tier 2 verifies quantitative SNR, RMS, spectral centroid, band energy, and SAV energy balance rather than cross-platform bit equality.
+- **`wasm32-wasip1`**: Unverified (not bundled in the current Nix `rustc 1.99.1` sysroot; `wasm32-unknown-unknown` is the primary target for Functone plugin hosting).
+- Cross-target `f32` / `f64` outputs may differ in trailing ULPs due to platform `libm` and FMA contraction; Tier 2 verifies quantitative SNR, RMS, spectral centroid, band energy, contact diagnostics, and SAV energy balance.
