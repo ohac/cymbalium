@@ -17,3 +17,7 @@ cymbalium-functone = { path = "../cymbalium-functone" }
 
 [lints.rust]
 unsafe_code = "deny"
+
+[features]
+# Build the dedicated dual-shell Guest instead of the Plate/Ride Guest.
+hihat = []

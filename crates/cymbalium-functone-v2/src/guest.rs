@@ -56,7 +56,7 @@ impl Heap {
     fn record(&self, ptr: u32, len: u32) -> Result<&[u8], Status> {
         self.0
             .iter()
-            .find(|a| a.ptr == ptr && ptr % 8 == 0 && a.data().len() == len as usize)
+            .find(|a| a.ptr == ptr && ptr.is_multiple_of(8) && a.data().len() == len as usize)
             .map(Allocation::data)
             .ok_or(InvalidBuffer)
     }
@@ -145,7 +145,12 @@ impl Guest {
             .ok_or(InvalidBuffer)?;
         let mut samples = vec![0.; r.frame_count as usize];
         inst.process(r.block_start_frame, &events, &mut samples)?;
-        for (dst, x) in a.bytes[a.padding..].chunks_exact_mut(4).zip(samples) {
+        for (dst, x) in a.bytes[a.padding..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(samples)
+        {
             dst.copy_from_slice(
                 &v2::quantize_q4_28(x)
                     .map_err(|_| PluginError)?

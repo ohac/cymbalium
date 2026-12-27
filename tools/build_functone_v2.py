@@ -1,4 +1,5 @@
-"""Build the offline CY7c.3 Guest and bind both projects to its actual digest."""
+"""Build the offline ABI v2 Guest and bind its projects to its actual digest."""
+import argparse
 import hashlib
 import json
 import os
@@ -10,13 +11,23 @@ OUT = ROOT / "outputs/cy7c3"
 PLUGIN = "org.cymbalium.stateful"
 
 
-def build():
+HIHAT_PLUGIN = "org.cymbalium.hihat-stateful"
+HIHAT_OUT = ROOT / "outputs/cy7c4b"
+
+
+def build(*, hihat=False):
+    output = HIHAT_OUT if hihat else OUT
+    target_dir = ROOT / ("target/hh" if hihat else "target")
+    templates = ROOT / "examples/functone-v2"
+    if hihat:
+        templates /= "hihat"
     target = "wasm32-unknown-unknown"
     flags = "-C target-feature=+simd128 -C link-arg=--max-memory=67108864"
     subprocess.run(["cargo", "build", "--frozen", "--release", "--target", target,
-                    "--target-dir", ROOT / "target", "-p", "cymbalium-functone-v2"],
+                    "--target-dir", target_dir, "-p", "cymbalium-functone-v2",
+                    *(["--features", "hihat"] if hihat else [])],
                    cwd=ROOT, env=dict(os.environ, RUSTFLAGS=flags), check=True)
-    wasm = (ROOT / "target" / target / "release/cymbalium_functone_v2.wasm").read_bytes()
+    wasm = (target_dir / target / "release/cymbalium_functone_v2.wasm").read_bytes()
     if len(wasm) > 32 * 1024**2:
         raise ValueError("Module exceeds 32 MiB")
     digest = hashlib.sha256(wasm).hexdigest()
@@ -37,17 +48,24 @@ def build():
         "resources": {"guest_memory_bytes": 67108864, "max_block_frames": 4096,
                       "max_events_per_block": 1024, "max_assets_bytes": 0},
     }
+    if hihat:
+        manifest["plugin_id"] = HIHAT_PLUGIN
+        manifest["events"].append("pedal")
+        manifest["parameters"] = [{"id": "preset", "value_type": "string", "required": False,
+                                   "max_length": 17, "default": "cy5_hihat_14_pair"}]
     data = (json.dumps(manifest, indent=2) + "\n").encode()
     if len(data) > 65536:
         raise ValueError("Manifest exceeds 64 KiB")
-    bundle = OUT / "bundle"
+    bundle = output / "bundle"
     bundle.mkdir(parents=True, exist_ok=True)
     (bundle / "module.wasm").write_bytes(wasm)
     (bundle / "plugin.json").write_bytes(data)
-    for template in (ROOT / "examples/functone-v2").glob("*.json"):
-        (OUT / template.name).write_text(template.read_text().replace("@MODULE_SHA256@", digest))
+    for template in templates.glob("*.json"):
+        (output / template.name).write_text(template.read_text().replace("@MODULE_SHA256@", digest))
     print(bundle, len(wasm), digest, flush=True)
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hihat", action="store_true", help="build the dedicated Pedal Guest")
+    build(hihat=parser.parse_args().hihat)

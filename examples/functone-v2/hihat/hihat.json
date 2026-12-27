@@ -1,0 +1,63 @@
+{
+  "format_version": 2,
+  "settings": {
+    "sample_rate": 48000,
+    "output_frames": 168000
+  },
+  "nodes": [
+    {
+      "type": "event_producer",
+      "id": "hits",
+      "events": [
+        {"absolute_frame": 0, "sequence": 0, "event_type": "note_on", "note_id": 1, "frequency_hz": 440.0, "velocity": 0.8},
+        {"absolute_frame": 0, "sequence": 1, "event_type": "strike", "intensity": 0.75},
+        {"absolute_frame": 2048, "sequence": 2, "event_type": "note_off", "note_id": 1},
+        {"absolute_frame": 24000, "sequence": 3, "event_type": "pedal", "position": 0.5},
+        {"absolute_frame": 24000, "sequence": 4, "event_type": "strike", "intensity": 0.75},
+        {"absolute_frame": 48000, "sequence": 5, "event_type": "pedal", "position": 1.0},
+        {"absolute_frame": 48000, "sequence": 6, "event_type": "strike", "intensity": 0.75},
+        {"absolute_frame": 72000, "sequence": 7, "event_type": "strike", "intensity": 0.45},
+        {"absolute_frame": 80000, "sequence": 8, "event_type": "strike", "intensity": 0.9},
+        {"absolute_frame": 88000, "sequence": 9, "event_type": "all_notes_off"},
+        {"absolute_frame": 96000, "sequence": 10, "event_type": "pedal", "position": 0.0, "ramp_frames": 2400},
+        {"absolute_frame": 112000, "sequence": 11, "event_type": "pedal", "position": 1.0, "ramp_frames": 12000},
+        {"absolute_frame": 118000, "sequence": 12, "event_type": "strike", "intensity": 0.6},
+        {"absolute_frame": 124000, "sequence": 13, "event_type": "strike", "intensity": 0.75},
+        {"absolute_frame": 132000, "sequence": 14, "event_type": "pedal", "position": 0.5, "ramp_frames": 9600},
+        {"absolute_frame": 135000, "sequence": 15, "event_type": "pedal", "position": 1.0, "ramp_frames": 3000},
+        {"absolute_frame": 139000, "sequence": 16, "event_type": "strike", "intensity": 0.8},
+        {"absolute_frame": 144000, "sequence": 17, "event_type": "choke"}
+      ]
+    },
+    {
+      "type": "plugin_instrument",
+      "id": "hat",
+      "plugin_id": "org.cymbalium.hihat-stateful",
+      "plugin_version": "0.1.0",
+      "module_sha256": "@MODULE_SHA256@",
+      "seed": 42,
+      "parameters": [
+        {
+          "id": "preset",
+          "value": "cy5_hihat_14_pair"
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "event_node": "hits",
+      "event_port": "events",
+      "instrument_node": "hat",
+      "instrument_port": "events"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "audio",
+      "nodes": [
+        "hat"
+      ]
+    }
+  ]
+}

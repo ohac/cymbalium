@@ -1,8 +1,9 @@
 //! Persistent, mono Functone instrument. One engine per Guest Store.
 #![cfg(any(target_arch = "wasm32", test))]
+use cymbalium_core::StrikeEvent;
+#[cfg(not(feature = "hihat"))]
 use cymbalium_core::{
     ComputeBackend, CymbalEngine, CymbalEngineConfig, CymbalPreset, QualityTier, StochasticConfig,
-    StrikeEvent,
 };
 use functone_plugin_api::v2::{self, CreateRequest, Event, EventType, Status};
 use functone_plugin_sdk::{OwnedParameter, ParameterValueOwned as Value};
@@ -11,6 +12,10 @@ use std::collections::BTreeSet;
 #[allow(unsafe_code)] // Only the ABI's unmangled export names.
 mod guest;
 
+#[cfg(feature = "hihat")]
+mod hihat;
+
+#[cfg(not(feature = "hihat"))]
 macro_rules! bank {
     ($id:literal) => {
         (
@@ -21,8 +26,12 @@ macro_rules! bank {
 }
 
 struct Instrument {
+    #[cfg(not(feature = "hihat"))]
     initial: Box<CymbalEngine>,
+    #[cfg(not(feature = "hihat"))]
     engine: Box<CymbalEngine>,
+    #[cfg(feature = "hihat")]
+    engine: hihat::Pair,
     active: BTreeSet<u64>,
     next: u64,
     maximum: u32,
@@ -34,6 +43,21 @@ impl Instrument {
         if r.channel_count != 1 || r.asset_count != 0 {
             return Err(Status::Unsupported);
         }
+        Self::from_config(r, params)
+    }
+
+    #[cfg(feature = "hihat")]
+    fn from_config(r: CreateRequest, params: &[OwnedParameter]) -> Result<Self, Status> {
+        Ok(Self {
+            engine: hihat::Pair::new(r, params)?,
+            active: BTreeSet::new(),
+            next: 0,
+            maximum: r.maximum_block_frames,
+        })
+    }
+
+    #[cfg(not(feature = "hihat"))]
+    fn from_config(r: CreateRequest, params: &[OwnedParameter]) -> Result<Self, Status> {
         let mut id = "cy1_plate_128";
         let mut amount = 0.0;
         for p in params {
@@ -89,6 +113,9 @@ impl Instrument {
 
     fn reset(&mut self) {
         // Restore the choke latch and every seeded stream, including strike variation.
+        #[cfg(feature = "hihat")]
+        self.engine.reset();
+        #[cfg(not(feature = "hihat"))]
         self.engine.clone_from(&self.initial);
         self.active.clear();
         self.next = 0;
@@ -100,6 +127,15 @@ impl Instrument {
             EventType::NoteOff if self.active.remove(&e.note_id) => (),
             EventType::AllNotesOff => self.active.clear(),
             EventType::Reset => self.reset(),
+            #[cfg(feature = "hihat")]
+            EventType::Pedal if e.note_id == 0 => {
+                self.engine.pedal(f64::from_bits(e.payload0), e.payload1)?
+            }
+            #[cfg(feature = "hihat")]
+            EventType::Choke if e.note_id == 0 && e.payload0 == 0 => {
+                self.engine.dsp.trigger_choke_at_offset(0)
+            }
+            #[cfg(not(feature = "hihat"))]
             EventType::Choke if e.note_id == 0 && e.payload0 == 0 => self
                 .engine
                 .trigger_choke_at_offset(0)
@@ -109,9 +145,13 @@ impl Instrument {
                     && e.payload2 == 0
                     && (e.note_id == 0 || self.active.contains(&e.note_id)) =>
             {
-                let hit = StrikeEvent::new(0., 0.62, 0., f64::from_bits(e.payload0), 0.65, None)
+                #[cfg(feature = "hihat")]
+                let (engine, radius) = (&mut self.engine.dsp, 0.78);
+                #[cfg(not(feature = "hihat"))]
+                let (engine, radius) = (&mut self.engine, 0.62);
+                let hit = StrikeEvent::new(0., radius, 0., f64::from_bits(e.payload0), 0.65, None)
                     .map_err(|_| Status::InvalidBuffer)?;
-                self.engine
+                engine
                     .schedule_strike_at_offset(0, &hit)
                     .map_err(|_| Status::PluginError)?;
             }
@@ -131,6 +171,12 @@ impl Instrument {
         let mut cursor = 0;
         for e in events {
             let at = e.sample_offset as usize;
+            #[cfg(feature = "hihat")]
+            if e.event_type == EventType::Pedal
+                && (start + at as u64).checked_add(e.payload1).is_none()
+            {
+                return Err(Status::InvalidBuffer);
+            }
             if cursor < at {
                 self.engine.render_block(&mut out[cursor..at]);
             }

@@ -18,7 +18,24 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 - **CY7a (Complete — 6/6 良い)**: Standalone `cymbalium-functone` Functone ABI v1 adapter crate (zero external deps, minimal FFI-only `unsafe`, compile-time embedded assets, Q4.28 rounding), verified on the real unmodified Functone Wasmtime Host (`108–121.5 dB` SNR vs Native `f32`, `plate-32` & `plate-128` SIMD128 pass default `10M` Fuel end-to-end; 512-mode Ride/Crash pass `plugin test --fuel 60000000`). Listening: **6 良い / 0 普通 / 0 不自然**. See [docs/CY7a-results.md](docs/CY7a-results.md), [docs/CY7a-listening-notes.md](docs/CY7a-listening-notes.md), and [docs/CY7b-abi-requirements.md](docs/CY7b-abi-requirements.md).
 - **CY7b through CY7c.2b** — [ABI requirements](docs/CY7b-abi-requirements.md) and Functone's resource policy, persistent Instrument Host and Project v2 event graph.
 - **CY7c.3 (Complete)** — [Stateful ABI v2 adapter](docs/CY7c.3-results.md) for Plate 128 and Natural Ride 512. Multiple strikes share one vibrating mode bank. ABI v1 remains available.
-- **Deferred** — CY7c.4 continuous pedal and CY7c.5 audio input.
+- **CY7c.4a / 4b (Complete)** — Functone Project v2 Pedal delivery and [Cymbalium Dual-Shell Hi-Hat](docs/CY7c.4b-results.md). Step, interrupted ramps, pedal chick, repeated strikes, hand choke and reset. Listening pending.
+- **Deferred** — CY7c.5 audio input.
+
+## Continuous Hi-Hat (CY7c.4b)
+
+Use a plugin-enabled Functone CLI with Project v2 Pedal support (commit
+`0fee062`). The dedicated Hi-Hat Bundle declares Pedal. Plate and Ride
+continue to use the CY7c.3 Bundle.
+
+```bash
+export FUNCTONE="$HOME/work/functone/target/release/functone"
+python3 tools/smoke_hihat_v2.py
+```
+
+The smoke builds offline and writes the [bound example projects](examples/functone-v2/hihat),
+Bundle, reports and 48 kHz mono listening files under `outputs/cy7c4b/`.
+Start with `hihat.wav` for the full articulation sequence or `chick.wav` for
+pedal alone. See [measurements and reproduction](docs/CY7c.4b-results.md).
 
 ## Stateful Functone Instrument (CY7c.3)
 

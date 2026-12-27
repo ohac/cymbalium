@@ -2360,17 +2360,31 @@ impl HiHatEngine {
         let has_stick = self.active_stick.is_some();
 
         if has_stick || need_rim {
+            // Check modal spans once so the independent projections can vectorize.
+            let re = &self.zt_re_f32[..mt];
+            let im = &self.zt_im_f32[..mt];
+            let inv = &self.inv_wd_t_f32[..mt];
+            let ratio = &self.s_over_wd_t_f32[..mt];
+            let q = &mut self.qt_buf_f32[..mt];
+            let v = &mut self.vt_buf_f32[..mt];
             for k in 0..mt {
-                let zi = self.zt_im_f32[k];
-                self.qt_buf_f32[k] = -zi * self.inv_wd_t_f32[k];
-                self.vt_buf_f32[k] = self.zt_re_f32[k] + self.s_over_wd_t_f32[k] * zi;
+                let zi = im[k];
+                q[k] = -zi * inv[k];
+                v[k] = re[k] + ratio[k] * zi;
             }
         }
         if need_rim {
+            // Check modal spans once so the independent projections can vectorize.
+            let re = &self.zb_re_f32[..mb];
+            let im = &self.zb_im_f32[..mb];
+            let inv = &self.inv_wd_b_f32[..mb];
+            let ratio = &self.s_over_wd_b_f32[..mb];
+            let q = &mut self.qb_buf_f32[..mb];
+            let v = &mut self.vb_buf_f32[..mb];
             for k in 0..mb {
-                let zi = self.zb_im_f32[k];
-                self.qb_buf_f32[k] = -zi * self.inv_wd_b_f32[k];
-                self.vb_buf_f32[k] = self.zb_re_f32[k] + self.s_over_wd_b_f32[k] * zi;
+                let zi = im[k];
+                q[k] = -zi * inv[k];
+                v[k] = re[k] + ratio[k] * zi;
             }
         }
 
