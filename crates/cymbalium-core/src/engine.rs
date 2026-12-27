@@ -1616,8 +1616,18 @@ impl CymbalEngine {
             self.promote_to_unified()?;
         }
 
+        let now = self.sample_clock();
         match &mut self.core {
             EngineCore::Unified(s) => {
+                // Streaming adapters schedule a contiguous audio block at a
+                // time. Retire completed blocks here while preserving future
+                // and overlapping channels scheduled by offline callers.
+                s.external_channels.retain(|channel| {
+                    channel
+                        .start_sample
+                        .saturating_add(channel.samples.len() as u64)
+                        > now
+                });
                 let sp = s.bank.spatial_response(cfg.radius_norm, cfg.angle_rad);
                 let mut audio_drive = Vec::with_capacity(s.active_indices.len());
                 for &orig_k in &s.active_indices {
@@ -1634,6 +1644,12 @@ impl CymbalEngine {
                 });
             }
             EngineCore::FullSav(s) => {
+                s.external_channels.retain(|channel| {
+                    channel
+                        .start_sample
+                        .saturating_add(channel.samples.len() as u64)
+                        > now
+                });
                 let sp = s.bank.spatial_response(cfg.radius_norm, cfg.angle_rad);
                 let inv_sqrt_m = 1.0 / s.bank.manifest.geometry_material.shell_mass_kg.sqrt();
                 let mut lin_drive = Vec::with_capacity(s.lin_orig_indices.len());

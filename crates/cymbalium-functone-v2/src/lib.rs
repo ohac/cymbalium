@@ -1,21 +1,28 @@
 //! Persistent, mono Functone instrument. One engine per Guest Store.
 #![cfg(any(target_arch = "wasm32", test))]
+#[cfg(not(feature = "external-input"))]
 use cymbalium_core::StrikeEvent;
-#[cfg(not(feature = "hihat"))]
+#[cfg(all(not(feature = "hihat"), not(feature = "external-input")))]
 use cymbalium_core::{
     ComputeBackend, CymbalEngine, CymbalEngineConfig, CymbalPreset, QualityTier, StochasticConfig,
 };
 use functone_plugin_api::v2::{self, CreateRequest, Event, EventType, Status};
+#[cfg(feature = "external-input")]
+use functone_plugin_sdk::OwnedParameter;
+#[cfg(not(feature = "external-input"))]
 use functone_plugin_sdk::{OwnedParameter, ParameterValueOwned as Value};
 use std::collections::BTreeSet;
 
 #[allow(unsafe_code)] // Only the ABI's unmangled export names.
 mod guest;
 
-#[cfg(feature = "hihat")]
+#[cfg(all(feature = "hihat", not(feature = "external-input")))]
 mod hihat;
 
-#[cfg(not(feature = "hihat"))]
+#[cfg(feature = "external-input")]
+mod external_input;
+
+#[cfg(all(not(feature = "hihat"), not(feature = "external-input")))]
 macro_rules! bank {
     ($id:literal) => {
         (
@@ -25,6 +32,7 @@ macro_rules! bank {
     };
 }
 
+#[cfg(not(feature = "external-input"))]
 struct Instrument {
     #[cfg(not(feature = "hihat"))]
     initial: Box<CymbalEngine>,
@@ -37,6 +45,7 @@ struct Instrument {
     maximum: u32,
 }
 
+#[cfg(not(feature = "external-input"))]
 impl Instrument {
     fn create(r: CreateRequest, params: &[OwnedParameter]) -> Result<Self, Status> {
         r.validate().map_err(|_| Status::InvalidRequest)?;
@@ -190,5 +199,8 @@ impl Instrument {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(feature = "external-input")]
+type Instrument = external_input::Resonator;
+
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "external-input")))]
 mod tests;

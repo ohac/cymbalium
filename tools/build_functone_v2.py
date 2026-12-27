@@ -13,19 +13,23 @@ PLUGIN = "org.cymbalium.stateful"
 
 HIHAT_PLUGIN = "org.cymbalium.hihat-stateful"
 HIHAT_OUT = ROOT / "outputs/cy7c4b"
+EXTERNAL_OUT = ROOT / "outputs/cy7c5c"
 
 
-def build(*, hihat=False):
-    output = HIHAT_OUT if hihat else OUT
-    target_dir = ROOT / ("target/hh" if hihat else "target")
+def build(*, hihat=False, external_input=False):
+    if hihat and external_input:
+        raise ValueError("Hi-Hat and external-input Guest builds are separate")
+    output = HIHAT_OUT if hihat else EXTERNAL_OUT if external_input else OUT
+    target_dir = ROOT / ("target/hh" if hihat else "target/cy7c5c" if external_input else "target")
     templates = ROOT / "examples/functone-v2"
     if hihat:
         templates /= "hihat"
     target = "wasm32-unknown-unknown"
     flags = "-C target-feature=+simd128 -C link-arg=--max-memory=67108864"
+    features = ["--features", "hihat"] if hihat else (
+        ["--features", "external-input"] if external_input else [])
     subprocess.run(["cargo", "build", "--frozen", "--release", "--target", target,
-                    "--target-dir", target_dir, "-p", "cymbalium-functone-v2",
-                    *(["--features", "hihat"] if hihat else [])],
+                    "--target-dir", target_dir, "-p", "cymbalium-functone-v2", *features],
                    cwd=ROOT, env=dict(os.environ, RUSTFLAGS=flags), check=True)
     wasm = (target_dir / target / "release/cymbalium_functone_v2.wasm").read_bytes()
     if len(wasm) > 32 * 1024**2:
@@ -53,6 +57,9 @@ def build(*, hihat=False):
         manifest["events"].append("pedal")
         manifest["parameters"] = [{"id": "preset", "value_type": "string", "required": False,
                                    "max_length": 17, "default": "cy5_hihat_14_pair"}]
+    if external_input:
+        manifest_template = ROOT / "examples/functone-v2/external-input/manifest-v2.json.in"
+        manifest = json.loads(manifest_template.read_text().replace("@MODULE_SHA256@", digest))
     data = (json.dumps(manifest, indent=2) + "\n").encode()
     if len(data) > 65536:
         raise ValueError("Manifest exceeds 64 KiB")
@@ -68,4 +75,7 @@ def build(*, hihat=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--hihat", action="store_true", help="build the dedicated Pedal Guest")
-    build(hihat=parser.parse_args().hihat)
+    parser.add_argument("--external-input", action="store_true",
+                        help="build the CY7c.5c external excitation Resonator Guest")
+    args = parser.parse_args()
+    build(hihat=args.hihat, external_input=args.external_input)

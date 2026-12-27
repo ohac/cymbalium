@@ -3,11 +3,11 @@
 use super::*;
 use functone_plugin_sdk::{self as sdk, GuestMemory, SdkError};
 use std::cell::RefCell;
+#[cfg(not(feature = "external-input"))]
+use v2::Status::PluginError;
 use v2::{
     ProcessRequest,
-    Status::{
-        InvalidBuffer, InvalidHandle, InvalidRequest, PluginError, ResourceLimit, Unsupported,
-    },
+    Status::{InvalidBuffer, InvalidHandle, InvalidRequest, ResourceLimit, Unsupported},
 };
 
 struct Allocation {
@@ -107,6 +107,7 @@ impl Guest {
         Ok(self.serial)
     }
 
+    #[cfg(not(feature = "external-input"))]
     fn process(&mut self, p: u32, n: u32) -> Result<(), Status> {
         let r = ProcessRequest::decode(self.heap.record(p, n)?).map_err(|_| InvalidRequest)?;
         let inst = self
@@ -158,6 +159,107 @@ impl Guest {
             );
         }
         Ok(())
+    }
+
+    #[cfg(feature = "external-input")]
+    fn process(&mut self, p: u32, n: u32) -> Result<(), Status> {
+        let r = ProcessRequest::decode(self.heap.record(p, n)?).map_err(|_| InvalidRequest)?;
+        let inst = self
+            .live
+            .as_mut()
+            .filter(|_| self.serial == r.instrument_handle)
+            .ok_or(InvalidHandle)?;
+        if r.input_port_count != 1 || r.output_port_count != 1 {
+            return Err(Unsupported);
+        }
+        let event_bytes = r
+            .event_count
+            .checked_mul(v2::EVENT_BYTES as u32)
+            .ok_or(InvalidBuffer)?;
+        let events_raw = if r.event_count == 0 {
+            &[][..]
+        } else {
+            self.heap.record(r.event_table_ptr, event_bytes)?
+        };
+        let events = sdk::v2::decode_event_batch(events_raw, r.event_count, r.frame_count)
+            .map_err(|_| InvalidBuffer)?;
+        let input_table = self
+            .heap
+            .record(r.input_buffer_table_ptr, v2::BUFFER_BYTES as u32)?;
+        let output_table = self
+            .heap
+            .record(r.output_buffer_table_ptr, v2::BUFFER_BYTES as u32)?;
+        let (input_desc, input_span) =
+            sdk::v2::decode_buffer(input_table, r.frame_count, self.heap.len())
+                .map_err(|_| InvalidBuffer)?;
+        let (output_desc, output_span) =
+            sdk::v2::decode_buffer(output_table, r.frame_count, self.heap.len())
+                .map_err(|_| InvalidBuffer)?;
+        if input_desc.port_ordinal != 0
+            || output_desc.port_ordinal != 0
+            || input_desc.channel_count != 1
+            || output_desc.channel_count != 1
+            || r.input_buffer_table_ptr == r.output_buffer_table_ptr
+            || Self::overlaps(
+                input_desc.data_ptr,
+                input_desc.data_len_bytes,
+                output_desc.data_ptr,
+                output_desc.data_len_bytes,
+            )
+        {
+            return Err(InvalidBuffer);
+        }
+        let event_len = event_bytes;
+        let metadata = [
+            (p, n),
+            (r.event_table_ptr, event_len),
+            (r.input_buffer_table_ptr, v2::BUFFER_BYTES as u32),
+            (r.output_buffer_table_ptr, v2::BUFFER_BYTES as u32),
+        ];
+        for (ptr, len) in metadata {
+            if len != 0
+                && (Self::overlaps(input_desc.data_ptr, input_desc.data_len_bytes, ptr, len)
+                    || Self::overlaps(output_desc.data_ptr, output_desc.data_len_bytes, ptr, len))
+            {
+                return Err(InvalidBuffer);
+            }
+        }
+        let mut input_bytes = vec![0; input_span.len()];
+        self.heap
+            .read(input_desc.data_ptr, &mut input_bytes)
+            .map_err(|_| InvalidBuffer)?;
+        let input = input_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| i32::from_le_bytes(*bytes))
+            .collect::<Vec<_>>();
+        let mut output = vec![0i32; r.frame_count as usize];
+        inst.process_audio(r.block_start_frame, &events, &input, &mut output)?;
+        let allocation = self
+            .heap
+            .0
+            .iter_mut()
+            .find(|a| a.ptr == output_desc.data_ptr && a.data().len() == output_span.len())
+            .ok_or(InvalidBuffer)?;
+        for (dst, sample) in allocation.bytes[allocation.padding..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(output)
+        {
+            dst.copy_from_slice(&sample.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "external-input")]
+    fn overlaps(a: u32, a_len: u32, b: u32, b_len: u32) -> bool {
+        let a_start = u64::from(a);
+        let b_start = u64::from(b);
+        let a_end = a_start + u64::from(a_len);
+        let b_end = b_start + u64::from(b_len);
+        a_start < b_end && b_start < a_end
     }
 
     fn handle(&mut self, p: u32, n: u32, destroy: bool) -> Result<(), Status> {
@@ -227,7 +329,7 @@ pub extern "C" fn functone_v2_instrument_destroy(p: u32, n: u32) -> u32 {
     GUEST.with_borrow_mut(|g| status(g.handle(p, n, true)))
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "external-input")))]
 mod tests {
     use super::*;
     use v2::{BufferDescriptor, HandleRequest};
@@ -310,5 +412,137 @@ mod tests {
         assert_eq!(functone_dealloc(audio, 256, 8), InvalidBuffer as u32);
         assert_eq!(functone_dealloc(audio, 256, 4), 0);
         assert_eq!(functone_dealloc(audio, 256, 4), InvalidBuffer as u32);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "external-input"))]
+mod external_audio_tests {
+    use super::*;
+    use v2::{BufferDescriptor, CreateRequest, HandleRequest, ProcessRequest};
+
+    fn upload(bytes: &[u8]) -> u32 {
+        let ptr = functone_alloc(bytes.len() as u32, 8);
+        assert_ne!(ptr, 0);
+        GUEST.with_borrow_mut(|guest| {
+            let allocation = guest
+                .heap
+                .0
+                .iter_mut()
+                .find(|item| item.ptr == ptr)
+                .unwrap();
+            allocation.bytes[allocation.padding..].copy_from_slice(bytes);
+        });
+        ptr
+    }
+
+    fn read(ptr: u32, len: usize) -> Vec<u8> {
+        GUEST.with_borrow(|guest| {
+            let allocation = guest.heap.0.iter().find(|item| item.ptr == ptr).unwrap();
+            allocation.data()[..len].to_vec()
+        })
+    }
+
+    #[test]
+    fn audio_process_reads_distinct_input_and_writes_stateful_output() {
+        assert_eq!(functone_abi_version(), v2::ABI_VERSION);
+        let request = CreateRequest {
+            sample_rate_hz: 48_000,
+            maximum_block_frames: 4096,
+            channel_count: 1,
+            channel_layout: 1,
+            instance_seed: 42,
+            parameter_table_ptr: 0,
+            parameter_count: 0,
+            asset_table_ptr: 0,
+            asset_count: 0,
+        };
+        let create_ptr = upload(&request.encode());
+        let handle = functone_v2_instrument_create(create_ptr, v2::CREATE_BYTES as u32);
+        assert_ne!(handle, 0);
+        let mut samples = [0i32; 64];
+        samples[0] = (0.1 * v2::Q4_28_SCALE) as i32;
+        let input = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect::<Vec<_>>();
+        let input_ptr = upload(&input);
+        let output_ptr = upload(&vec![0u8; input.len()]);
+        let input_descriptor = BufferDescriptor {
+            port_ordinal: 0,
+            channel_count: 1,
+            channel_layout: 1,
+            sample_format: 1,
+            data_ptr: input_ptr,
+            data_len_bytes: input.len() as u32,
+        };
+        let output_descriptor = BufferDescriptor {
+            data_ptr: output_ptr,
+            ..input_descriptor
+        };
+        let input_table = upload(&input_descriptor.encode());
+        let output_table = upload(&output_descriptor.encode());
+        let process = ProcessRequest {
+            instrument_handle: handle,
+            block_start_frame: 0,
+            frame_count: samples.len() as u32,
+            event_table_ptr: 0,
+            event_count: 0,
+            input_buffer_table_ptr: input_table,
+            input_port_count: 1,
+            output_buffer_table_ptr: output_table,
+            output_port_count: 1,
+        };
+        let process_ptr = upload(&process.encode());
+        assert_eq!(
+            functone_v2_process(process_ptr, v2::PROCESS_BYTES as u32),
+            Status::Ok as u32
+        );
+        let first_output = read(output_ptr, input.len());
+        assert_eq!(
+            read(input_ptr, input.len()),
+            input,
+            "Guest changed caller input allocation"
+        );
+        assert_ne!(first_output, input, "Guest returned the input as a dry mix");
+
+        let reset = upload(
+            &HandleRequest {
+                instrument_handle: handle,
+                flags: 0,
+            }
+            .encode(false),
+        );
+        assert_eq!(
+            functone_v2_reset(reset, v2::RESET_BYTES as u32),
+            Status::Ok as u32
+        );
+        assert_eq!(
+            functone_v2_process(process_ptr, v2::PROCESS_BYTES as u32),
+            Status::Ok as u32
+        );
+        assert_eq!(read(output_ptr, input.len()), first_output);
+        let destroy = upload(
+            &HandleRequest {
+                instrument_handle: handle,
+                flags: 0,
+            }
+            .encode(true),
+        );
+        assert_eq!(
+            functone_v2_instrument_destroy(destroy, v2::DESTROY_BYTES as u32),
+            Status::Ok as u32
+        );
+        for (ptr, len) in [
+            (create_ptr, v2::CREATE_BYTES as u32),
+            (input_ptr, input.len() as u32),
+            (output_ptr, input.len() as u32),
+            (input_table, v2::BUFFER_BYTES as u32),
+            (output_table, v2::BUFFER_BYTES as u32),
+            (process_ptr, v2::PROCESS_BYTES as u32),
+            (reset, v2::RESET_BYTES as u32),
+            (destroy, v2::DESTROY_BYTES as u32),
+        ] {
+            assert_eq!(functone_dealloc(ptr, len, 8), Status::Ok as u32);
+        }
     }
 }

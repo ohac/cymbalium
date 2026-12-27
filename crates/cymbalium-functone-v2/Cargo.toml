@@ -21,3 +21,10 @@ unsafe_code = "deny"
 [features]
 # Build the dedicated dual-shell Guest instead of the Plate/Ride Guest.
 hihat = []
+# Build a dedicated ABI v2 Resonator Guest with one mono Q4.28 audio input.
+external-input = []
+
+[[example]]
+name = "cy7c5c-native-reference"
+path = "examples/cy7c5c_native_reference.rs"
+required-features = ["external-input"]

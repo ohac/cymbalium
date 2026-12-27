@@ -19,7 +19,12 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 - **CY7b through CY7c.2b** — [ABI requirements](docs/CY7b-abi-requirements.md) and Functone's resource policy, persistent Instrument Host and Project v2 event graph.
 - **CY7c.3 (Complete)** — [Stateful ABI v2 adapter](docs/CY7c.3-results.md) for Plate 128 and Natural Ride 512. Multiple strikes share one vibrating mode bank. ABI v1 remains available.
 - **CY7c.4a / 4b (Complete)** — Functone Project v2 Pedal delivery and [Cymbalium Dual-Shell Hi-Hat](docs/CY7c.4b-results.md). Step, interrupted ramps, pedal chick, repeated strikes, hand choke and reset. Listening pending.
-- **Deferred** — CY7c.5 audio input.
+- **CY7c.5c (Host API complete; Project JSON pending)** — Plate 128 uses the
+  ABI v2 Resonator input as a physical generalized modal force. The synthetic
+  signal enters the existing spatial mode projection and shares modal state
+  with Strike / Choke. The separate Project v2 JSON path remains untested and
+  deferred until the CY7c.5b renderer integration is available; see
+  [CY7c.5c results](docs/CY7c.5c-results.md).
 
 ## Continuous Hi-Hat (CY7c.4b)
 
@@ -36,6 +41,25 @@ The smoke builds offline and writes the [bound example projects](examples/functo
 Bundle, reports and 48 kHz mono listening files under `outputs/cy7c4b/`.
 Start with `hihat.wav` for the full articulation sequence or `chick.wav` for
 pedal alone. See [measurements and reproduction](docs/CY7c.4b-results.md).
+
+## External Modal Excitation (CY7c.5c)
+
+The Plate 128 Resonator Bundle accepts one Mono Q4.28 input. Each input sample
+is projected through the existing spatial response and mode excitation gains;
+the source is not added to the output. The production Host test uses a
+deterministic synthetic input fixture and does not depend on audio files.
+
+```bash
+python3 tools/build_functone_v2.py --external-input
+bash tools/test_cy7c5c_host.sh
+python3 tools/measure_cy7c5c.py outputs/cy7c5c/plate-external-input.wav
+```
+
+The Host smoke uses the local Functone checkout named by `FUNCTONE` (default
+`/home/ohashi/work/functone`) and writes generated WASM, WAV and raw PCM under
+ignored `outputs/cy7c5c/`. Project JSON rendering is not part of this step.
+See the [CY7c.5c completion record](docs/CY7c.5c-results.md) for physical
+units, Q4.28 hashes, block invariance, Resource/Fuel readings and handoff.
 
 ## Stateful Functone Instrument (CY7c.3)
 
