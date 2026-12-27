@@ -1,0 +1,19 @@
+[package]
+name = "cymbalium-functone-v2"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cymbalium-core = { path = "../cymbalium-core" }
+functone-plugin-api = { path = "../../vendor/functone/crates/functone-plugin-api" }
+functone-plugin-sdk = { path = "../../vendor/functone/crates/functone-plugin-sdk" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cymbalium-functone = { path = "../cymbalium-functone" }
+
+[lints.rust]
+unsafe_code = "deny"

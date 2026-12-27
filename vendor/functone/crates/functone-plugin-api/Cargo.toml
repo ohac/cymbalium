@@ -1,0 +1,9 @@
+[package]
+name = "functone-plugin-api"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version = "1.85"
+
+[lints.rust]
+unsafe_code = "forbid"

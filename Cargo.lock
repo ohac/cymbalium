@@ -21,8 +21,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cymbalium-functone-v2"
+version = "0.1.0"
+dependencies = [
+ "cymbalium-core",
+ "cymbalium-functone",
+ "functone-plugin-api",
+ "functone-plugin-sdk",
+]
+
+[[package]]
 name = "cymbalium-wasm-harness"
 version = "0.4.0-cy6d"
 dependencies = [
  "cymbalium-core",
+]
+
+[[package]]
+name = "functone-plugin-api"
+version = "0.1.0"
+
+[[package]]
+name = "functone-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "functone-plugin-api",
 ]

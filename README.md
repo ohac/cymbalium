@@ -6,7 +6,7 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 
 - **Zero external crate dependencies** in `cymbalium-core` and `cymbalium-cli` (`std` only)
 - **Zero `unsafe` code** (`unsafe_code = "forbid"` workspace-wide)
-- **Functone-agnostic core**: `cymbalium-core` has no dependency on DAW-specific types, ABI, Q4.28 audio encoding, or file I/O (future `cymbalium-functone` will live as an independent adapter crate in CY7)
+- **Functone-agnostic core**: `cymbalium-core` has no dependency on DAW-specific types, ABI, Q4.28 audio encoding, or file I/O (the Functone adapters live in separate crates)
 - **Offline precomputation / lightweight runtime split**: FEM eigenmodes, acoustic radiation, damping, virtual hammering, and optional von Kármán membrane strain tensors are precomputed offline in `cymbal-lab` and exported to the versioned `CMYM` v1 and `CMYN` v1 binary+JSON formats.
 
 ## Roadmap
@@ -16,7 +16,23 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 - **CY6c (Complete — 14 良い / 0 普通 / 0 不自然 / 7 未評価)**: Dual-Shell 14" Hi-Hat + improved CY5.5 Pedal Chick (with CY5 legacy compatibility) + Open Shimmer + Choke, Mallet (`Hertz` & `SmoothPulse`, Roll/Swell), Brush (`Tap`/`Slap`/`Sweep`/`Scrape`/`Swirl`, `ride_v2`/`ride_v1`/`hihat`), Rivet & Chain Sizzle (`Noise`/`Stochastic`/`Hybrid`), pure sample-buffer External Audio Excitation (+ CLI WAV input & Resonator Effect), optional Full Nonlinear SAV (`CMYN` v1) ([docs/CY6c-results.md](docs/CY6c-results.md), [docs/CY6c-listening-notes.md](docs/CY6c-listening-notes.md))
 - **CY6d (Complete — audio quality passed)**: Safe Rust auto-vectorized `f64` & hybrid `f32` backends (`--backend f64-ref | f64 | f32`), in-memory portable DSP Core (`from_memory`, `render_block_f32`, `schedule_strike_at_offset`, `trigger_choke_at_offset`, latency/tail/memory queries), verified `wasm32-unknown-unknown` Scalar & SIMD128 Node.js execution (`~441 KB`, Full SAV real-time `0.775x` RTF in WASM!), `list-presets` & verified self-contained Nix packaging. Listening (`D01/D04/D06/D11/D12`): 4 indistinguishable / 1 slight difference (practically fine); `D02/D03/D05/D07/D08/D09/D10` 未評価. ([docs/CY6d-results.md](docs/CY6d-results.md), [docs/CY6d-listening-notes.md](docs/CY6d-listening-notes.md), [docs/CY7-functone-handoff.md](docs/CY7-functone-handoff.md))
 - **CY7a (Complete — 6/6 良い)**: Standalone `cymbalium-functone` Functone ABI v1 adapter crate (zero external deps, minimal FFI-only `unsafe`, compile-time embedded assets, Q4.28 rounding), verified on the real unmodified Functone Wasmtime Host (`108–121.5 dB` SNR vs Native `f32`, `plate-32` & `plate-128` SIMD128 pass default `10M` Fuel end-to-end; 512-mode Ride/Crash pass `plugin test --fuel 60000000`). Listening: **6 良い / 0 普通 / 0 不自然**. See [docs/CY7a-results.md](docs/CY7a-results.md), [docs/CY7a-listening-notes.md](docs/CY7a-listening-notes.md), and [docs/CY7b-abi-requirements.md](docs/CY7b-abi-requirements.md).
-- **CY7b (Next — waiting on Functone-side Fuel / Resource Policy work)**: General physical-modeling ABI extensions (configurable Fuel, persistent instrument instances, sample-offset events, continuous Pedal/Choke, audio input, latency/tail reporting, shared assets)
+- **CY7b through CY7c.2b** — [ABI requirements](docs/CY7b-abi-requirements.md) and Functone's resource policy, persistent Instrument Host and Project v2 event graph.
+- **CY7c.3 (Complete)** — [Stateful ABI v2 adapter](docs/CY7c.3-results.md) for Plate 128 and Natural Ride 512. Multiple strikes share one vibrating mode bank. ABI v1 remains available.
+- **Deferred** — CY7c.4 continuous pedal and CY7c.5 audio input.
+
+## Stateful Functone Instrument (CY7c.3)
+
+With Rust, the wasm32-unknown-unknown standard library, LLD, Python 3, Node.js and
+a Functone CLI built with `plugin-wasmtime` on PATH, run
+
+```bash
+python3 tools/smoke_functone_v2.py
+```
+
+This builds the Bundle offline, fills the two [Project templates](examples/functone-v2)
+with the module hash, and verifies both renders under `outputs/cy7c3/`.
+Set `FUNCTONE` to select another CLI executable. See the [completion record](docs/CY7c.3-results.md)
+for individual render commands and measured Fuel budgets.
 
 ## Functone Plugin (CY7a) — Build, Bundle, Install & Use (NixOS)
 

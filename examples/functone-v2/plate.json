@@ -1,0 +1,93 @@
+{
+  "format_version": 2,
+  "settings": {
+    "sample_rate": 48000,
+    "output_frames": 96000
+  },
+  "nodes": [
+    {
+      "type": "event_producer",
+      "id": "hits",
+      "events": [
+        {
+          "absolute_frame": 0,
+          "sequence": 0,
+          "event_type": "note_on",
+          "note_id": 1,
+          "frequency_hz": 440.0,
+          "velocity": 0.8
+        },
+        {
+          "absolute_frame": 0,
+          "sequence": 1,
+          "event_type": "strike",
+          "intensity": 0.8
+        },
+        {
+          "absolute_frame": 8192,
+          "sequence": 2,
+          "event_type": "note_off",
+          "note_id": 1
+        },
+        {
+          "absolute_frame": 16384,
+          "sequence": 3,
+          "event_type": "strike",
+          "intensity": 0.35
+        },
+        {
+          "absolute_frame": 24579,
+          "sequence": 4,
+          "event_type": "strike",
+          "intensity": 0.95
+        },
+        {
+          "absolute_frame": 32768,
+          "sequence": 5,
+          "event_type": "choke"
+        },
+        {
+          "absolute_frame": 57344,
+          "sequence": 6,
+          "event_type": "reset"
+        },
+        {
+          "absolute_frame": 57344,
+          "sequence": 7,
+          "event_type": "strike",
+          "intensity": 0.65
+        }
+      ]
+    },
+    {
+      "type": "plugin_instrument",
+      "id": "plate",
+      "plugin_id": "org.cymbalium.stateful",
+      "plugin_version": "0.1.0",
+      "module_sha256": "@MODULE_SHA256@",
+      "seed": 42,
+      "parameters": [
+        {
+          "id": "preset",
+          "value": "cy1_plate_128"
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "event_node": "hits",
+      "event_port": "events",
+      "instrument_node": "plate",
+      "instrument_port": "events"
+    }
+  ],
+  "outputs": [
+    {
+      "id": "audio",
+      "nodes": [
+        "plate"
+      ]
+    }
+  ]
+}
