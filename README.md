@@ -19,12 +19,12 @@ Cymbalium is a standalone Rust DSP engine and CLI for physical- and stochastic-m
 - **CY7b through CY7c.2b** — [ABI requirements](docs/CY7b-abi-requirements.md) and Functone's resource policy, persistent Instrument Host and Project v2 event graph.
 - **CY7c.3 (Complete)** — [Stateful ABI v2 adapter](docs/CY7c.3-results.md) for Plate 128 and Natural Ride 512. Multiple strikes share one vibrating mode bank. ABI v1 remains available.
 - **CY7c.4a / 4b (Complete)** — Functone Project v2 Pedal delivery and [Cymbalium Dual-Shell Hi-Hat](docs/CY7c.4b-results.md). Step, interrupted ramps, pedal chick, repeated strikes, hand choke and reset. Listening pending.
-- **CY7c.5c (Host API complete; Project JSON pending)** — Plate 128 uses the
-  ABI v2 Resonator input as a physical generalized modal force. The synthetic
-  signal enters the existing spatial mode projection and shares modal state
-  with Strike / Choke. The separate Project v2 JSON path remains untested and
-  deferred until the CY7c.5b renderer integration is available; see
-  [CY7c.5c results](docs/CY7c.5c-results.md).
+- **CY7c.5 (Complete)** — ABI v2 mono Audio Input, Project v2 Instrument →
+  Resonator graph, and Plate 128 external physical excitation are integrated.
+  Full / Repeat / Exact Range / Node / Stem and 512 / 4096 frame comparisons,
+  direct Host PCM24 comparison, CY7c.3 / 4b and ABI v1 regressions passed.
+  Stereo, fan-in, external WAV input, and Project Event routing to `plugin_audio`
+  remain deferred. See the [CY7c.5 final integration record](docs/CY7c.5-final-results.md).
 
 ## Continuous Hi-Hat (CY7c.4b)
 
@@ -60,6 +60,17 @@ The Host smoke uses the local Functone checkout named by `FUNCTONE` (default
 ignored `outputs/cy7c5c/`. Project JSON rendering is not part of this step.
 See the [CY7c.5c completion record](docs/CY7c.5c-results.md) for physical
 units, Q4.28 hashes, block invariance, Resource/Fuel readings and handoff.
+
+For the final Project v2 integration, build the plugin-enabled Functone CLI
+from the CY7c.5b source, build both Cymbalium Bundles, then run:
+
+```bash
+FUNCTONE=/path/to/plugin-enabled/functone python3 tools/test_cy7c5_project.py
+```
+
+This checks the tracked `resonator-only`, `dry-plus-resonator`, and `fanout`
+Projects and writes measurements and render artifacts under the ignored
+`outputs/cy7c5-project/` directory.
 
 ## Stateful Functone Instrument (CY7c.3)
 

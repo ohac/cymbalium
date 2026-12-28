@@ -65,7 +65,7 @@ def resonance_peaks(path):
     return sorted(peaks, key=lambda item: item[1], reverse=True)[:8]
 
 
-def main(path):
+def main(path, tail_start):
     samples = read_pcm24(path)
     peak = max(map(abs, samples))
     print(f"frames={len(samples)} peak={peak:.9f} ({db(peak):.2f} dBFS) "
@@ -75,11 +75,11 @@ def main(path):
     for frame in [2048, 4096, 8192, 12000, 24000, 28000, 34000, 40000, 41000, 42000, 44000, 46000]:
         window = samples[frame:frame + 2400]
         print(f"  frame={frame} rms={rms(window):.9f} ({db(rms(window)):.2f} dBFS)")
-    tail = samples[41000:]
+    tail = samples[tail_start:]
     tail_peak = max(map(abs, tail), default=0.0)
     tail_threshold = max(tail_peak * 0.01, 1.0 / 8388608.0)
     last = max((i for i, x in enumerate(tail) if abs(x) >= tail_threshold), default=-1)
-    print(f"post-input tail peak={tail_peak:.9g}; duration above -40 dB tail peak="
+    print(f"post-input tail from frame {tail_start} peak={tail_peak:.9g}; duration above -40 dB tail peak="
           f"{max(0, last + 1) / 48:.2f} ms (threshold={tail_threshold:.3g})")
     print("largest SoX FFT local peaks (Hz, relative magnitude):")
     for frequency, magnitude in resonance_peaks(path):
@@ -87,6 +87,6 @@ def main(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: measure_cy7c5c.py PREVIEW.wav")
-    main(sys.argv[1])
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("usage: measure_cy7c5c.py PREVIEW.wav [INPUT_STOP_FRAME]")
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) == 3 else 41000)
